@@ -2,13 +2,13 @@
   "expo": {
     "name": "Kaboom!",
     "slug": "kaboom",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "backgroundColor": "#F6F4FF",
     "android": {
       "package": "com.kaboom.quiz",
-      "versionCode": 1,
+      "versionCode": 2,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#7C3AED"
