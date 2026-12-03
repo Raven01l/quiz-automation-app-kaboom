@@ -73,6 +73,25 @@ Arayüz ve soruların tamamı **Türkçe** (varsayılan) ve **İngilizce**dir.
 | Kategoriler 7 değil 6 olmalı | Bilim ile Doğa ve Hayvanlar birleşti: "Bilim ve Doğa" (36 soru); ana sayfada 6 kutu tam sığar |
 | Web sitesi ve alan adı | Firebase Hosting'de yayında; telefona ana ekran kısayolu olarak eklenebiliyor (PWA). Alan adı sonra bağlanacak |
 
+## 8. hafta geri bildirimlerinin karşılığı (sunum harici eklenenler)
+
+| Geri bildirim | Uygulamadaki karşılığı |
+|---|---|
+| Şifreyi bilen herkes değiştirebiliyor; e-posta doğrulaması olmalı | Profil > Şifre Değiştir: mevcut şifre + e-postaya gelen tek kullanımlık bağlantı. Bağlantı web sürümünü açar, e-posta tekrar sorulur, sonra yeni şifre belirlenir |
+| Bağlantı 3.600 sn (60 dk) geçerli olmalı | İstek zamanı kaydedilir; 60 dakikadan eski veya daha önce kullanılmış bağlantı reddedilir |
+| Son 5 şifre tekrar kullanılamamalı (ISO 27002) | Şifreler tuzlanmış, 2.000 kez SHA-256 ile özetlenip `users/{uid}/private/security` belgesinde saklanır (en yeni 5). Bu belgeyi yalnızca hesabın sahibi okuyabilir, yönetici bile göremez |
+| Rastgele 1.000 soru üretip veritabanına aktar | `scripts/generate-questions.mjs` tablolardan (başkentler, plakalar, bölgeler, elementler, eserler, tarihler…) iki dilli 1.000 soru üretir; `scripts/import-questions.mjs` bunları Firestore'a onaylı olarak yükler |
+
+MFA (SMS veya doğrulama uygulaması) Firebase'de ücretli Identity Platform gerektirdiği için eklenmedi; e-posta bağlantısı ikinci adım olarak kullanılır.
+
+### Kurulum adımları (bir kez)
+
+1. Firebase konsolu → **Authentication** → **Sign-in method** → **E-posta/Şifre** → **E-posta bağlantısı (şifresiz oturum açma)** seçeneğini aç → **Kaydet**.
+2. **Authentication** → **Settings** → **Authorized domains** listesinde `kaboom-a3e47.web.app` ve `localhost` olduğundan emin ol.
+3. Kuralları yayınla: `firebase deploy --only firestore:rules`
+4. Web sürümünü güncelle: `npx expo export --platform web` ve `firebase deploy --only hosting`
+5. Soruları yükle (yönetici hesabıyla): `node scripts/import-questions.mjs`
+
 ## Firebase kurulumu (bir kez)
 
 Ücretsiz Spark planı yeterlidir.
@@ -120,6 +139,19 @@ Alan adı ekledikten sonra Authentication → Settings → **Authorized domains*
 
 Firestore kurallarını değiştirdiğinde konsola kopyalamak yerine: `firebase deploy --only firestore:rules`
 
+## Android APK (EAS Build)
+
+Expo Go olmadan kurulabilen bir APK dosyası Expo'nun ücretsiz bulut derleme hizmetiyle üretilir:
+
+```bash
+npm install -g eas-cli
+eas login
+eas build -p android --profile preview
+```
+
+Derleme bitince verilen bağlantıdan `.apk` dosyası indirilir. Telefonda "bilinmeyen kaynaklardan yükleme" izni verilerek kurulur.
+Yeni bir APK için önce `app.json` içindeki `version` (ör. 1.0.1) ve `android.versionCode` (ör. 2) değerlerini artır.
+
 ## Çalıştırma
 
 Gerekenler: Node.js 20 veya üstü, telefonda **Expo Go** uygulaması.
@@ -144,11 +176,14 @@ npx expo install --fix
 ```
 App.js                    Ekran yönlendirme
 src/AppContext.js         Hesap, oyunlar, sorular, düello, dil ve tema (uygulama durumu)
-src/backend.js            Firebase ile tüm iletişim (giriş, Firestore, canlı düello)
+src/backend.js            Firebase ile tüm iletişim (giriş, Firestore, canlı düello, şifre değiştirme)
+src/passwordHistory.js    Son 5 şifrenin tuzlanmış özetleri (SHA-256)
+scripts/                  1.000 soruluk üretici ve Firestore'a aktarma betiği
 src/firebaseConfig.js     Firebase proje bilgileri (kurulum adım 4)
 firestore.rules           Firestore güvenlik kuralları
 metro.config.js           Varsayılan Expo Metro ayarı
 firebase.json             Firebase Hosting ve Firestore kuralları ayarı
+eas.json                  Android APK derleme ayarı (EAS Build)
 public/                   Web sayfası şablonu, PWA manifest dosyası ve simgeler
 assets/                   Uygulama simgesi ve açılış ekranı görseli
 src/i18n.js               Tüm Türkçe ve İngilizce metinler
@@ -188,6 +223,8 @@ Yeni soruları eklemeden önce ikinci bir kaynakla doğrulayın.
 - Düello şimdilik 2 kişiliktir; daha kalabalık odalar sonraki adım.
 - Google ile giriş şimdilik misafir girişine yönlendirir; gerçek bağlantı için Google Cloud OAuth ayarı gerekir.
 - Kendi alan adı (ör. kaboom.com.tr) henüz bağlanmadı; site şimdilik `.web.app` adresinde.
+- Şifre değiştirme kuralları istemci tarafında uygulanır; tam güvenlik için aynı kontrol sunucuda (Cloud Functions, ücretli Blaze planı) yapılmalıdır.
+- Tüm onaylı sorular girişte bir kez okunur (1.000+ okuma); kullanıcı sayısı artarsa sayfalı okuma gerekir.
 
 ---
 

@@ -5,18 +5,18 @@ import { useApp } from '../AppContext';
 import Shell from '../components/Shell';
 import { Button, Card, SectionTitle, Title } from '../components/ui';
 import { THEMES, font, makeStyles, space, useTheme } from '../theme';
-import { checkPassword, dayStreak, formatDate, formatNumber, levelInfo, maskName } from '../utils';
+import { dayStreak, formatDate, formatNumber, levelInfo, maskName } from '../utils';
 import { badgeStatus } from '../badges';
 import DeleteAccountModal from '../components/DeleteAccountModal';
 import { LangSwitch } from './AuthScreen';
 
 export default function ProfileScreen() {
-  const { user, prefs, updatePrefs, changePassword, games, totalPoints, tx, lang, setLang, holidays, activeHoliday, startHoliday, endHoliday } = useApp();
+  const { user, prefs, updatePrefs, requestPasswordChange, games, totalPoints, tx, lang, setLang, holidays, activeHoliday, startHoliday, endHoliday } = useApp();
   const t = useTheme();
   const s = useStyles();
   const [current, setCurrent] = useState('');
-  const [next, setNext] = useState('');
   const [message, setMessage] = useState(null);
+  const [sending, setSending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const demo = user.isAnonymous;
 
@@ -44,12 +44,16 @@ export default function ProfileScreen() {
     ];
   }, [games, holidays, lang]);
 
+  // Week-8 feedback: the current password alone can't change it; an emailed 60-minute link is needed
   async function submitPassword() {
-    const err = await changePassword(current, next);
-    setMessage(err ? { error: true, text: err } : { error: false, text: tx('prof.pwUpdated') });
-    if (!err) {
+    setMessage(null);
+    setSending(true);
+    const res = await requestPasswordChange(current);
+    setSending(false);
+    if (res.error) setMessage({ error: true, text: res.error });
+    else {
+      setMessage({ error: false, text: tx('pw.sent', { e: res.email, m: res.minutes }) });
       setCurrent('');
-      setNext('');
     }
   }
 
@@ -120,18 +124,10 @@ export default function ProfileScreen() {
         <>
           <SectionTitle>{tx('prof.pw')}</SectionTitle>
           <Card>
+            <Text style={[s.muted, { marginBottom: space.md }]}>{tx('pw.how')}</Text>
             <TextInput style={s.input} secureTextEntry value={current} onChangeText={setCurrent} placeholder={tx('prof.current')} placeholderTextColor={t.muted} />
-            <TextInput style={s.input} secureTextEntry value={next} onChangeText={setNext} placeholder={tx('prof.new')} placeholderTextColor={t.muted} />
-            {next ? (
-              <Text style={[s.muted, { marginBottom: space.sm }]}>
-                {checkPassword(next)
-                  .rules.filter((r) => !r.ok)
-                  .map((r) => tx(r.key))
-                  .join(' · ') || tx('prof.pwOk')}
-              </Text>
-            ) : null}
             {message ? <Text style={{ color: message.error ? t.wrong : t.correct, marginBottom: space.sm }}>{message.text}</Text> : null}
-            <Button title={tx('prof.update')} small onPress={submitPassword} disabled={!current || !next} style={{ alignSelf: 'flex-start' }} />
+            <Button title={tx('pw.send')} icon="mail" small onPress={submitPassword} disabled={!current || sending} style={{ alignSelf: 'flex-start' }} />
           </Card>
         </>
       ) : null}

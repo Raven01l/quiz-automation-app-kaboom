@@ -25,6 +25,11 @@ service cloud.firestore {
       match /games/{gameId} {
         allow read, write: if signedIn() && request.auth.uid == uid;
       }
+
+      // Password history + pending password change: only the owner, not even an admin
+      match /private/{docId} {
+        allow read, write: if signedIn() && request.auth.uid == uid;
+      }
     }
 
     // Questions: approved ones are public to players; new ones arrive as "pending";

@@ -37,6 +37,11 @@ const ERRORS = {
   'duel/started': 'duel.errStarted',
   'duel/own-room': 'duel.errOwn',
   'duel/try-again': 'err.generic',
+  'pw/link-used': 'pw.errUsed',
+  'pw/link-expired': 'pw.errExpired',
+  'pw/recent': 'pw.errRecent',
+  'auth/invalid-action-code': 'pw.errUsed',
+  'auth/expired-action-code': 'pw.errExpired',
 };
 
 export function AppProvider({ children }) {
@@ -47,6 +52,15 @@ export function AppProvider({ children }) {
   const [route, setRoute] = useState({ screen: 'Home', params: {}, n: 0 });
   const [lang, setLangState] = useState('tr');
   const pendingProfile = useRef(null); // filled in by sign-up / guest before Firebase signs the user in
+  // Set when the web version was opened from an emailed password-change link
+  const [pwLink, setPwLink] = useState(() => {
+    if (!backend.isConfigured || typeof window === 'undefined' || !window.location?.href) return null;
+    try {
+      return backend.readPasswordLink(window.location.href);
+    } catch {
+      return null;
+    }
+  });
 
   const t = useCallback((key, vars) => translate(lang, key, vars), [lang]);
   const errorText = useCallback((e) => t(ERRORS[e?.code] || 'err.generic'), [t]);
@@ -164,14 +178,49 @@ export function AppProvider({ children }) {
     navigate('Home');
   }
 
-  async function changePassword(current, next) {
-    if (!checkPassword(next).valid) return t('err.newPwRules');
+  // Password change, step 1: check the current password, then email a 60-minute link
+  async function requestPasswordChange(current) {
+    if (!current) return { error: t('err.currentPw') };
     try {
-      await backend.changePassword(current, next);
+      return await backend.requestPasswordChange(current);
+    } catch (err) {
+      if (err?.code === 'auth/operation-not-allowed') return { error: t('pw.errSetup') };
+      return { error: ERRORS[err?.code] === 'err.badLogin' ? t('err.currentPw') : errorText(err) };
+    }
+  }
+
+  // Step 2 (web): sign in with the link and check it is still valid
+  async function openPasswordLink(email) {
+    try {
+      const e = email.trim().toLowerCase();
+      if (!isEmail(e)) return t('err.email');
+      await backend.openPasswordLink(window.location.href, e, pwLink.token);
       return null;
     } catch (err) {
-      return ERRORS[err?.code] === 'err.badLogin' ? t('err.currentPw') : errorText(err);
+      if (err?.code === 'auth/invalid-email') return t('pw.errEmail');
+      return errorText(err);
     }
+  }
+
+  // Step 3 (web): the new password must follow the rules and not be one of the last 5
+  async function finishPasswordChange(next, again) {
+    if (!checkPassword(next).valid) return t('err.newPwRules');
+    if (next !== again) return t('pw.errMatch');
+    try {
+      await backend.finishPasswordChange(pwLink.token, next);
+      return null;
+    } catch (err) {
+      return errorText(err);
+    }
+  }
+
+  // Leave the link page: clean the address bar so a refresh doesn't reopen it
+  function closePasswordLink() {
+    try {
+      window.history.replaceState(null, '', '/');
+    } catch {}
+    setPwLink(null);
+    navigate('Home');
   }
 
   // Privacy (KVKK): optional anonymous reason, then delete everything
@@ -303,7 +352,8 @@ export function AppProvider({ children }) {
   const value = {
     loading, user, games, prefs, route, navigate, lang, setLang, tx: t, errorText,
     questions, questionMap, community, toReview, totalPoints, holidays, activeHoliday,
-    signUp, logIn, guestLogIn, logOut, changePassword, deleteAccount,
+    signUp, logIn, guestLogIn, logOut, deleteAccount,
+    requestPasswordChange, pwLink, openPasswordLink, finishPasswordChange, closePasswordLink,
     saveGame, updatePrefs, startHoliday, endHoliday,
     submitQuestion, listMySubmissions, listPending, moderate, importQuestions, refreshCommunity,
     createDuel, joinDuel, isAdmin: user?.role === 'admin', isConfigured: backend.isConfigured,

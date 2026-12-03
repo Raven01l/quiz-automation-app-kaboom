@@ -18,6 +18,7 @@ import DuelScreen from './src/screens/DuelScreen';
 import DuelRoomScreen from './src/screens/DuelRoomScreen';
 import ModerationScreen from './src/screens/ModerationScreen';
 import SetupNeededScreen from './src/screens/SetupNeededScreen';
+import PasswordLinkScreen from './src/screens/PasswordLinkScreen';
 
 const SCREENS = {
   Home: HomeScreen,
@@ -40,8 +41,10 @@ function ThemedStatusBar() {
 }
 
 function Router() {
-  const { loading, user, route, isConfigured, isAdmin } = useApp();
+  const { loading, user, route, isConfigured, isAdmin, pwLink } = useApp();
   const t = useTheme();
+  // Opened from an emailed password-change link: this screen stays on top while signing in
+  if (pwLink) return <PasswordLinkScreen />;
   if (loading) {
     return (
       <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: t.bg }}>

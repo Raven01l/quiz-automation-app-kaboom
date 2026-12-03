@@ -16,6 +16,9 @@ import {
   reauthenticateWithCredential,
   updatePassword,
   deleteUser,
+  sendSignInLinkToEmail,
+  isSignInWithEmailLink,
+  signInWithEmailLink,
 } from 'firebase/auth';
 import {
   getFirestore,
@@ -36,6 +39,8 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { firebaseConfig } from './firebaseConfig';
+import { isRecent, randomHex, withPassword } from './passwordHistory';
+import { PW_LINK_MINUTES, WEB_URL } from './config';
 
 export const isConfigured = Boolean(firebaseConfig.apiKey && !firebaseConfig.apiKey.includes('PASTE'));
 
@@ -64,6 +69,24 @@ function fail(code) {
   throw e;
 }
 
+// Private per-user data (password history, pending password change); only the owner can read it
+const securityRef = (uid) => doc(db, 'users', uid, 'private', 'security');
+
+async function readSecurity(uid) {
+  const snap = await getDoc(securityRef(uid));
+  return snap.exists() ? snap.data() : null;
+}
+
+// Saving the history must never block signing in (e.g. before the new rules are published)
+async function rememberPassword(uid, password) {
+  try {
+    const sec = await readSecurity(uid);
+    await setDoc(securityRef(uid), withPassword(password, sec), { merge: true });
+  } catch (e) {
+    console.warn('Password history not saved', e?.code || e);
+  }
+}
+
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I to avoid mix-ups
 
 function randomCode(length = 6) {
@@ -82,11 +105,15 @@ export const backend = {
 
   async signUp({ email, password }) {
     const cred = await createUserWithEmailAndPassword(auth, email, password);
+    await rememberPassword(cred.user.uid, password);
     return cred.user.uid;
   },
 
   async logIn({ email, password }) {
-    await signInWithEmailAndPassword(auth, email, password);
+    const cred = await signInWithEmailAndPassword(auth, email, password);
+    // Accounts made before the password history existed start their history here
+    const sec = await readSecurity(cred.user.uid).catch(() => null);
+    if (!sec?.history?.length) await rememberPassword(cred.user.uid, password);
   },
 
   async guest() {
@@ -102,9 +129,65 @@ export const backend = {
     await reauthenticateWithCredential(u, EmailAuthProvider.credential(u.email, password));
   },
 
-  async changePassword(current, next) {
+  // ---------- Password change, step 1 (in the app) ----------
+  // Knowing the password is not enough (someone may have seen it, or the laptop was left open):
+  // after the current password we email a one-time link that is valid for 60 minutes.
+  async requestPasswordChange(current) {
+    const u = auth.currentUser;
     await backend.reauth(current);
-    await updatePassword(auth.currentUser, next);
+    const sec = await readSecurity(u.uid);
+    const token = randomHex(16);
+    // The current password goes into the history too, so it can't simply be chosen again
+    const patch = { ...withPassword(current, sec), pwChange: { token, requestedAt: Date.now() } };
+    await setDoc(securityRef(u.uid), patch, { merge: true });
+    // The email address is not put in the link (Firebase advice): the same browser remembers it,
+    // on another device the user types it again, which is one more check.
+    await sendSignInLinkToEmail(auth, u.email, { url: `${WEB_URL}/?pwchange=${token}`, handleCodeInApp: true });
+    try {
+      globalThis.localStorage?.setItem('kaboom:pwEmail', u.email);
+    } catch {}
+    return { email: u.email, minutes: PW_LINK_MINUTES };
+  },
+
+  // ---------- Password change, step 2 (the emailed link opens the web version) ----------
+  // Returns { token, email } when the current page was opened from such a link
+  readPasswordLink(href) {
+    if (!href || !isSignInWithEmailLink(auth, href)) return null;
+    const url = new URL(href);
+    const cont = url.searchParams.get('continueUrl');
+    const token = url.searchParams.get('pwchange') || (cont ? new URL(cont).searchParams.get('pwchange') : null);
+    if (!token) return null;
+    let email = '';
+    try {
+      email = globalThis.localStorage?.getItem('kaboom:pwEmail') || '';
+    } catch {}
+    return { token, email };
+  },
+
+  // Signs in with the link, then checks that the request is ours, unused and under 60 minutes old
+  async openPasswordLink(href, email, token) {
+    const cred = await signInWithEmailLink(auth, email, href);
+    const sec = await readSecurity(cred.user.uid);
+    const req = sec?.pwChange;
+    if (!req || req.token !== token) fail('pw/link-used');
+    if (Date.now() - req.requestedAt > PW_LINK_MINUTES * 60 * 1000) fail('pw/link-expired');
+    return cred.user.email;
+  },
+
+  async finishPasswordChange(token, next) {
+    const u = auth.currentUser;
+    if (!u) fail('pw/link-used');
+    const sec = await readSecurity(u.uid);
+    const req = sec?.pwChange;
+    if (!req || req.token !== token) fail('pw/link-used');
+    if (Date.now() - req.requestedAt > PW_LINK_MINUTES * 60 * 1000) fail('pw/link-expired');
+    if (isRecent(next, sec)) fail('pw/recent');
+    await updatePassword(u, next);
+    // The link is single-use: remove the request and save the new password in the history
+    await setDoc(securityRef(u.uid), { ...withPassword(next, sec), pwChange: null }, { merge: true });
+    try {
+      globalThis.localStorage?.removeItem('kaboom:pwEmail');
+    } catch {}
   },
 
   // Deletes games, profile and the login itself. Email users must confirm their password first.
@@ -117,6 +200,7 @@ export const backend = {
       docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
       await batch.commit();
     }
+    await deleteDoc(securityRef(uid)).catch(() => {});
     await deleteDoc(doc(db, 'users', uid));
     await deleteUser(auth.currentUser);
   },

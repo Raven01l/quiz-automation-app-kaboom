@@ -166,7 +166,7 @@ export function LangSwitch({ lang, setLang, tx }) {
   );
 }
 
-function Field({ label, value, onChange, placeholder, secure, keyboard, capitalize = 'none' }) {
+export function Field({ label, value, onChange, placeholder, secure, keyboard, capitalize = 'none' }) {
   const t = useTheme();
   const s = useStyles();
   return (

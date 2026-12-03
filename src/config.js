@@ -38,4 +38,12 @@ export const PAGE_SIZE = 20;
 
 // Login lockout: after 5 wrong tries, lock for increasing times (minutes)
 export const MAX_ATTEMPTS = 5;
+
+// Password change: the emailed link works for 60 minutes (3,600 s) and only once.
+// The link always opens the web version, which finishes the change (also for phone users).
+export const PW_LINK_MINUTES = 60;
+export const WEB_URL =
+  typeof window !== 'undefined' && window.location?.origin?.startsWith('http')
+    ? window.location.origin
+    : 'https://kaboom-a3e47.web.app';
 export const LOCK_MINUTES = [3, 5, 60, 120];
