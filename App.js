@@ -19,6 +19,9 @@ import DuelRoomScreen from './src/screens/DuelRoomScreen';
 import ModerationScreen from './src/screens/ModerationScreen';
 import SetupNeededScreen from './src/screens/SetupNeededScreen';
 import PasswordLinkScreen from './src/screens/PasswordLinkScreen';
+import ForcedPasswordScreen from './src/screens/ForcedPasswordScreen';
+import LocalDuelScreen from './src/screens/LocalDuelScreen';
+import WhatsNewModal from './src/components/WhatsNewModal';
 
 const SCREENS = {
   Home: HomeScreen,
@@ -32,6 +35,7 @@ const SCREENS = {
   Profile: ProfileScreen,
   Duel: DuelScreen,
   DuelRoom: DuelRoomScreen,
+  LocalDuel: LocalDuelScreen,
   Moderation: ModerationScreen,
 };
 
@@ -41,9 +45,9 @@ function ThemedStatusBar() {
 }
 
 function Router() {
-  const { loading, user, route, isConfigured, isAdmin, pwLink } = useApp();
+  const { loading, user, route, isConfigured, isAdmin, pwLink, mustChangePw, showWhatsNew, closeWhatsNew } = useApp();
   const t = useTheme();
-  // Opened from an emailed password-change link: this screen stays on top while signing in
+  // Opened from an emailed link (password change, forgot password, sign-in): this screen stays on top while signing in
   if (pwLink) return <PasswordLinkScreen />;
   if (loading) {
     return (
@@ -54,9 +58,16 @@ function Router() {
   }
   if (!isConfigured) return <SetupNeededScreen />;
   if (!user) return <AuthScreen />;
+  // Password was reset on Firebase's page to one of the last 5 (or one that breaks the rules)
+  if (mustChangePw) return <ForcedPasswordScreen />;
   const Screen = (route.screen === 'Moderation' && !isAdmin ? null : SCREENS[route.screen]) || HomeScreen;
   // key: every navigation starts the screen with fresh state
-  return <Screen key={route.n} />;
+  return (
+    <>
+      <Screen key={route.n} />
+      <WhatsNewModal visible={showWhatsNew && route.screen !== 'Game' && route.screen !== 'DuelRoom' && route.screen !== 'LocalDuel'} onClose={closeWhatsNew} />
+    </>
+  );
 }
 
 export default function App() {

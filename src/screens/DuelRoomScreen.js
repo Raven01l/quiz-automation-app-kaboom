@@ -1,21 +1,23 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BackHandler, Pressable, ScrollView, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useApp } from '../AppContext';
 import { backend } from '../backend';
-import { Button, Card, ConfirmDialog, ProgressBar } from '../components/ui';
+import { Avatar, Button, Card, ConfirmDialog, ProgressBar } from '../components/ui';
 import { categoryInfo } from '../config';
 import { ANSWER_TILES, font, makeStyles, space, useTheme } from '../theme';
-import { formatNumber, maskName, pointsFor } from '../utils';
+import { firstName, formatNumber, maskName, pointsFor } from '../utils';
 import { localize } from '../i18n';
+import { DifficultyTag } from './GameScreen';
 
 const READY_SECONDS = 3;
-const REVEAL_MS = 2500; // how long both answers stay on screen before the next question
-const GRACE_MS = 6000; // if the opponent hasn't answered this long after time is up, move on without them
+const REVEAL_MS = 2500; // how long everyone's answers stay on screen before the next question
+const GRACE_MS = 6000; // if someone hasn't answered this long after time is up, move on without them
+const SIDE_COLORS = ['#F97316', '#0EA5E9', '#10B981', '#EC4899', '#EAB308'];
 
-// Live duel: both phones watch the same Firestore document (duels/<code>).
-// Each player writes only their own answers; either phone may advance to the next question.
+// Live duel room (2–6 players, week-12 feedback): every phone watches the same Firestore
+// document (duels/<code>). Each player writes only their own answers; any phone may advance.
 export default function DuelRoomScreen() {
   const { route, user, tx, lang, navigate, saveGame, prefs } = useApp();
   const t = useTheme();
@@ -43,23 +45,33 @@ export default function DuelRoomScreen() {
   }, []);
 
   const isHost = duel?.hostUid === me;
-  const opp = duel ? (isHost ? duel.guestUid : duel.hostUid) : null;
-  const oppName = duel ? (isHost ? duel.guestName : duel.hostName) || '' : '';
-  const shownOppName = prefs.hideName ? maskName(oppName) : oppName;
+  const ids = duel?.playerIds || [];
+  const players = duel?.players || {};
+  const others = ids.filter((p) => p !== me);
+  const active = ids.filter((p) => !players[p]?.left);
+  const maxPlayers = duel?.maxPlayers || 2;
+  const realName = (p) => players[p]?.name || '';
+  // Names of others follow my privacy setting; "Sen" for me
+  const nameOf = (p) => (p === me ? tx('duel.you') : prefs.hideName ? maskName(realName(p)) : firstName(realName(p)) || realName(p));
+  // A player's photo is in the room only if they chose to share it (name not hidden)
+  const photoOf = (p) => (p === me ? players[p]?.photo || user.photo || null : players[p]?.photo || null);
   const questions = duel?.questions || [];
   const index = duel?.current ?? 0;
   const timeLimit = duel?.timeLimit || 10;
-  const myAnswers = duel?.answers?.[me] || {};
-  const oppAnswers = (opp && duel?.answers?.[opp]) || {};
+  const answersOf = (p) => duel?.answers?.[p] || {};
+  const myAnswers = answersOf(me);
   const myAnswer = myAnswers[index];
-  const oppAnswer = oppAnswers[index];
   const playing = duel?.status === 'playing';
   const inCountdown = playing && index === 0 && countdown >= 0;
-  const bothAnswered = Boolean(myAnswer && oppAnswer);
+  const answeredCount = active.filter((p) => answersOf(p)[index]).length;
+  const allAnswered = active.length > 0 && answeredCount === active.length;
 
-  const score = (answers) => Object.values(answers).reduce((n, a) => n + (a?.points || 0), 0);
-  const myScore = score(myAnswers);
-  const oppScore = score(oppAnswers);
+  const scoreOf = (p) => Object.values(answersOf(p)).reduce((n, a) => n + (a?.points || 0), 0);
+  const correctOf = (p) => questions.filter((q, i) => answersOf(p)[i]?.chosen === q.correct).length;
+  const ranking = [...ids].sort((a, b) => scoreOf(b) - scoreOf(a));
+  const myScore = scoreOf(me);
+  const myRank = 1 + ids.filter((p) => scoreOf(p) > myScore).length; // ties share a place
+  const topTied = ids.filter((p) => scoreOf(p) === scoreOf(ranking[0])).length > 1;
 
   // 3-2-1 countdown before the first question
   useEffect(() => {
@@ -93,24 +105,24 @@ export default function DuelRoomScreen() {
     return () => clearInterval(id);
   }, [playing, inCountdown, index, Boolean(myAnswer)]);
 
-  // Both answered: show the result briefly, then move on
+  // Everyone answered: show the result briefly, then move on
   useEffect(() => {
-    if (!playing || !bothAnswered) return undefined;
+    if (!playing || !allAnswered) return undefined;
     const id = setTimeout(() => backend.advanceDuel(code, index).catch(() => {}), REVEAL_MS);
     return () => clearTimeout(id);
-  }, [playing, bothAnswered, index]);
+  }, [playing, allAnswered, index]);
 
-  // Opponent stuck or disconnected: move on without them after the grace period
+  // Someone stuck or disconnected: move on without them after the grace period
   useEffect(() => {
-    if (!playing || !myAnswer || oppAnswer) return undefined;
+    if (!playing || !myAnswer || allAnswered) return undefined;
     const wait = Math.max(0, timeLimit * 1000 - (Date.now() - startedAt.current)) + GRACE_MS;
     const id = setTimeout(() => backend.advanceDuel(code, index, true).catch(() => {}), wait);
     return () => clearTimeout(id);
-  }, [playing, Boolean(myAnswer), Boolean(oppAnswer), index]);
+  }, [playing, Boolean(myAnswer), allAnswered, index]);
 
   // Save the finished duel to my history once
   useEffect(() => {
-    if (duel?.status !== 'finished' || saved.current) return;
+    if (duel?.status !== 'finished' || saved.current || !ids.includes(me)) return;
     saved.current = true;
     const answers = questions.map((q, i) => {
       const a = myAnswers[i] || { chosen: null, timeMs: timeLimit * 1000, points: 0 };
@@ -124,6 +136,7 @@ export default function DuelRoomScreen() {
       run = a.chosen === a.correct ? run + 1 : 0;
       best = Math.max(best, run);
     });
+    const bestOther = Math.max(0, ...others.map(scoreOf));
     saveGame({
       id: `duel-${code}-${me}`,
       date: Date.now(),
@@ -137,7 +150,14 @@ export default function DuelRoomScreen() {
       wrongCount: answers.length - correctCount - timeoutCount,
       timeoutCount,
       bestStreak: best,
-      duel: { code, opponent: oppName, opponentScore: oppScore, result: myScore > oppScore ? 'win' : myScore < oppScore ? 'lose' : 'draw' },
+      duel: {
+        code,
+        opponent: others.map(realName).join(', '),
+        opponentScore: bestOther,
+        result: myScore > bestOther ? 'win' : myScore < bestOther ? 'lose' : 'draw',
+        rank: myRank,
+        players: ids.length,
+      },
     });
   }, [duel?.status]);
 
@@ -149,7 +169,7 @@ export default function DuelRoomScreen() {
     const correct = choice !== null && choice === q.correct;
     let streak = 0;
     for (let i = index - 1; i >= 0 && myAnswers[i] && myAnswers[i].chosen === questions[i].correct; i--) streak += 1;
-    const pts = correct ? pointsFor(timeMs, timeLimit, streak + 1).total : 0;
+    const pts = correct ? pointsFor(timeMs, timeLimit, streak + 1, q.difficulty).total : 0;
     backend.submitDuelAnswer(code, me, index, { chosen: choice, timeMs, points: pts }).catch(() => {
       sending.current = false;
     });
@@ -157,7 +177,7 @@ export default function DuelRoomScreen() {
 
   async function leave() {
     setConfirmLeave(false);
-    if (duel && ['waiting', 'ready', 'playing'].includes(duel.status)) await backend.leaveDuel(code, me).catch(() => {});
+    if (duel && ['waiting', 'playing'].includes(duel.status)) await backend.leaveDuel(code, me).catch(() => {});
     navigate('Duel');
   }
 
@@ -166,7 +186,8 @@ export default function DuelRoomScreen() {
     return <Centered><Text style={s.muted}>{tx('duel.loading')}</Text></Centered>;
   }
 
-  if (duel === null || (duel.status === 'abandoned' && duel.leftBy === me)) {
+  // Room gone, I closed/left it, or I'm not in it (e.g. left the waiting room)
+  if (duel === null || (duel.status === 'abandoned' && duel.leftBy === me) || players[me]?.left || (duel.status !== 'abandoned' && !ids.includes(me))) {
     return (
       <Centered>
         <Text style={s.bigTitle}>{tx('duel.closed')}</Text>
@@ -176,18 +197,21 @@ export default function DuelRoomScreen() {
   }
 
   if (duel.status === 'abandoned') {
+    const hostClosed = duel.leftBy === duel.hostUid && !duel.startedAt;
     return (
       <Centered>
         <Ionicons name="exit-outline" size={48} color={t.accentStrong} />
         <Text style={s.bigTitle}>{tx('duel.abandoned')}</Text>
-        <Text style={s.muted}>{tx('duel.oppLeft')}</Text>
+        <Text style={s.muted}>{tx(hostClosed ? 'room.hostClosed' : others.length > 1 ? 'room.othersLeft' : 'duel.oppLeft')}</Text>
         <Button title={tx('duel.again')} onPress={() => navigate('Duel')} style={{ marginTop: space.lg }} />
       </Centered>
     );
   }
 
-  if (duel.status === 'waiting' || duel.status === 'ready') {
+  if (duel.status === 'waiting') {
     const cat = categoryInfo(duel.category);
+    const enough = ids.length >= 2;
+    const emptySeats = Math.max(0, maxPlayers - ids.length);
     return (
       <SafeAreaView style={s.root}>
         <ScrollView contentContainerStyle={s.lobby}>
@@ -195,22 +219,38 @@ export default function DuelRoomScreen() {
           <Text style={s.code} selectable>
             {code}
           </Text>
-          <Text style={[s.muted, { textAlign: 'center', marginBottom: space.xl }]}>{tx('duel.shareCode')}</Text>
+          <Text style={[s.muted, { textAlign: 'center', marginBottom: space.md }]}>{tx('duel.shareCode')}</Text>
+          <View style={s.roomInfo}>
+            <Ionicons name={duel.visibility === 'public' ? 'globe-outline' : 'lock-closed'} size={14} color={t.muted} />
+            <Text style={s.small}>{tx(duel.visibility === 'public' ? 'room.public' : 'room.private')}</Text>
+            <Text style={s.small}>·</Text>
+            <Ionicons name="people-outline" size={14} color={t.muted} />
+            <Text style={s.small}>{tx('room.seats', { n: ids.length, max: maxPlayers })}</Text>
+          </View>
           <Card style={s.lobbyCard}>
-            <Player name={tx('duel.you')} host={isHost} />
-            <Text style={s.vs}>{tx('duel.vs')}</Text>
-            {duel.status === 'ready' ? <Player name={shownOppName} host={!isHost} /> : <Text style={s.muted}>{tx('duel.waiting')}</Text>}
+            {ids.map((p) => (
+              <Player key={p} id={p} />
+            ))}
+            {Array.from({ length: emptySeats }).map((_, i) => (
+              <View key={`empty-${i}`} style={s.player}>
+                <View style={s.emptySeat}>
+                  <Ionicons name="person-add-outline" size={22} color={t.muted} />
+                </View>
+                <Text style={s.small}>{tx('room.free')}</Text>
+              </View>
+            ))}
           </Card>
           <Text style={[s.muted, { marginTop: space.md }]}>
             {tx(`cat.${cat.id}`)} · {tx('questionsN', { n: questions.length })} · {tx('secondsN', { n: timeLimit })}
           </Text>
-          {duel.status === 'ready' && isHost ? (
+          {isHost ? (
             <>
-              <Text style={s.joined}>{tx('duel.joined', { name: shownOppName })}</Text>
-              <Button title={tx('duel.start')} icon="play" variant="gold" big onPress={() => backend.startDuel(code)} style={{ marginTop: space.md, alignSelf: 'stretch' }} />
+              <Text style={[s.joined, !enough && { color: t.muted }]}>{enough ? tx('room.canStart', { n: ids.length }) : tx('duel.waiting')}</Text>
+              <Button title={tx('duel.start')} icon="play" variant="gold" big onPress={() => backend.startDuel(code)} disabled={!enough} style={{ marginTop: space.md, alignSelf: 'stretch' }} />
             </>
-          ) : null}
-          {duel.status === 'ready' && !isHost ? <Text style={s.joined}>{tx('duel.waitHost', { name: shownOppName })}</Text> : null}
+          ) : (
+            <Text style={s.joined}>{tx('duel.waitHost', { name: nameOf(duel.hostUid) })}</Text>
+          )}
           <Button title={isHost ? tx('duel.cancel') : tx('duel.leave')} variant="secondary" onPress={leave} style={{ marginTop: space.lg, alignSelf: 'stretch' }} />
         </ScrollView>
       </SafeAreaView>
@@ -218,21 +258,48 @@ export default function DuelRoomScreen() {
   }
 
   if (duel.status === 'finished') {
-    const result = myScore > oppScore ? 'win' : myScore < oppScore ? 'lose' : 'draw';
-    const color = result === 'win' ? t.correct : result === 'lose' ? t.wrong : t.accent;
-    const icon = result === 'win' ? 'trophy' : result === 'lose' ? 'sad-outline' : 'git-compare';
-    const correctOf = (answers) => questions.filter((q, i) => answers[i]?.chosen === q.correct).length;
+    const two = ids.length === 2;
+    const opp = others[0];
+    const result = myRank === 1 ? (topTied ? 'draw' : 'win') : two ? 'lose' : 'rank';
+    const color = result === 'win' ? t.correct : result === 'lose' || result === 'rank' ? t.wrong : t.accent;
+    const icon = result === 'win' ? 'trophy' : result === 'draw' ? 'git-compare' : 'sad-outline';
+    const title = result === 'rank' ? tx('room.rankTitle', { n: myRank }) : tx(`duel.${result}`);
+    const sub = two
+      ? tx(`duel.${result}Sub`, { name: nameOf(opp) })
+      : result === 'win'
+        ? tx('room.winMulti', { n: ids.length - 1 })
+        : result === 'draw'
+          ? tx('room.drawMulti')
+          : tx('room.rankSub', { n: myRank, total: ids.length });
     return (
       <SafeAreaView style={s.root}>
         <ScrollView contentContainerStyle={s.lobby}>
           <View style={[s.resultHero, { backgroundColor: color }]}>
             <Ionicons name={icon} size={56} color="#fff" />
-            <Text style={s.resultTitle}>{tx(`duel.${result}`)}</Text>
-            <Text style={s.resultSub}>{tx(`duel.${result}Sub`, { name: shownOppName })}</Text>
+            <Text style={s.resultTitle}>{title}</Text>
+            <Text style={s.resultSub}>{sub}</Text>
           </View>
-          <View style={s.scoreRow}>
-            <ScoreCard name={tx('duel.you')} score={myScore} correct={correctOf(myAnswers)} total={questions.length} winner={result === 'win'} />
-            <ScoreCard name={shownOppName} score={oppScore} correct={correctOf(oppAnswers)} total={questions.length} winner={result === 'lose'} />
+          <View style={s.rankList}>
+            {ranking.map((p) => {
+              const place = 1 + ids.filter((x) => scoreOf(x) > scoreOf(p)).length;
+              return (
+                <Card key={p} style={[s.rankRow, p === me && { borderColor: t.accent, borderWidth: 2 }]}>
+                  <Text style={[s.place, place === 1 && { color: t.goldText }]}>{place}.</Text>
+                  <Avatar name={realName(p) || '?'} photo={photoOf(p)} size={36} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={s.playerName} numberOfLines={1}>
+                      {nameOf(p)}
+                      {players[p]?.left ? ` (${tx('room.leftTag')})` : ''}
+                    </Text>
+                    <Text style={s.small}>
+                      {tx('duel.correctN', { n: correctOf(p) })} / {questions.length}
+                    </Text>
+                  </View>
+                  {place === 1 ? <Ionicons name="trophy" size={18} color={t.goldText} /> : null}
+                  <Text style={s.cardScore}>{formatNumber(scoreOf(p), lang)}</Text>
+                </Card>
+              );
+            })}
           </View>
           <Button title={tx('duel.again')} icon="people" variant="gold" big onPress={() => navigate('Duel')} style={{ alignSelf: 'stretch', marginTop: space.lg }} />
           <Button title={tx('duel.home')} icon="home" variant="secondary" onPress={() => navigate('Home')} style={{ alignSelf: 'stretch', marginTop: space.sm }} />
@@ -249,9 +316,7 @@ export default function DuelRoomScreen() {
         <View style={s.readyCircle}>
           <Text style={s.readyNumber}>{countdown > 0 ? countdown : tx('game.go')}</Text>
         </View>
-        <Text style={s.muted}>
-          {tx('duel.you')} {tx('duel.vs')} {shownOppName}
-        </Text>
+        <Text style={s.muted}>{others.length === 1 ? `${tx('duel.you')} ${tx('duel.vs')} ${nameOf(others[0])}` : tx('room.playersN', { n: ids.length })}</Text>
       </Centered>
     );
   }
@@ -261,17 +326,29 @@ export default function DuelRoomScreen() {
   const cat = categoryInfo(q.category);
   const ratio = myAnswer ? 0 : leftMs / (timeLimit * 1000);
   const timerColor = ratio > 0.5 ? t.correct : ratio > 0.25 ? t.gold : t.wrong;
+  const activeOthers = others.filter((p) => !players[p]?.left);
 
   let status = null;
-  if (myAnswer && !oppAnswer) status = { text: tx('duel.waitingOpp'), color: t.muted, icon: 'hourglass-outline' };
-  if (bothAnswered) {
-    const oc = oppAnswer.chosen === q.correct;
-    status = {
-      text: oc ? tx('duel.oppCorrect', { name: shownOppName }) : oppAnswer.chosen === null ? tx('duel.oppTimeout', { name: shownOppName }) : tx('duel.oppWrong', { name: shownOppName }),
-      color: oc ? t.correct : t.wrong,
-      icon: oc ? 'checkmark-circle' : 'close-circle',
-    };
+  if (myAnswer && !allAnswered) {
+    status = { text: activeOthers.length === 1 ? tx('duel.waitingOpp') : tx('room.waitingN', { n: answeredCount, total: active.length }), color: t.muted, icon: 'hourglass-outline' };
   }
+  if (allAnswered) {
+    if (activeOthers.length === 1) {
+      const oa = answersOf(activeOthers[0])[index];
+      const oc = oa?.chosen === q.correct;
+      const name = nameOf(activeOthers[0]);
+      status = {
+        text: oc ? tx('duel.oppCorrect', { name }) : oa?.chosen === null ? tx('duel.oppTimeout', { name }) : tx('duel.oppWrong', { name }),
+        color: oc ? t.correct : t.wrong,
+        icon: oc ? 'checkmark-circle' : 'close-circle',
+      };
+    } else {
+      const right = active.filter((p) => answersOf(p)[index]?.chosen === q.correct).length;
+      status = { text: tx('room.rightN', { n: right, total: active.length }), color: right ? t.correct : t.wrong, icon: 'people' };
+    }
+  }
+  // Players sorted by score for the board; me first when tied
+  const board = [...ids].sort((a, b) => scoreOf(b) - scoreOf(a) || (a === me ? -1 : b === me ? 1 : 0));
 
   return (
     <SafeAreaView style={s.root} edges={['top', 'bottom']}>
@@ -286,15 +363,19 @@ export default function DuelRoomScreen() {
       </View>
 
       <View style={s.board}>
-        <View style={[s.side, { backgroundColor: t.accent }]}>
-          <Text style={s.sideName} numberOfLines={1}>{tx('duel.you')}</Text>
-          <Text style={s.sideScore}>{formatNumber(myScore, lang)}</Text>
-        </View>
-        <Text style={s.vs}>{tx('duel.vs')}</Text>
-        <View style={[s.side, { backgroundColor: '#F97316' }]}>
-          <Text style={s.sideName} numberOfLines={1}>{shownOppName}</Text>
-          <Text style={s.sideScore}>{formatNumber(oppScore, lang)}</Text>
-        </View>
+        {board.map((p, i) => {
+          const done = Boolean(answersOf(p)[index]);
+          const bg = p === me ? t.accent : SIDE_COLORS[others.indexOf(p) % SIDE_COLORS.length];
+          return (
+            <View key={p} style={[s.side, { backgroundColor: bg }, players[p]?.left && { opacity: 0.4 }]}>
+              <Text style={s.sideName} numberOfLines={1}>
+                {nameOf(p)}
+                {!allAnswered && done && p !== me ? ' ✓' : ''}
+              </Text>
+              <Text style={s.sideScore}>{formatNumber(scoreOf(p), lang)}</Text>
+            </View>
+          );
+        })}
       </View>
 
       <View style={{ paddingHorizontal: space.lg }}>
@@ -303,9 +384,12 @@ export default function DuelRoomScreen() {
 
       <ScrollView contentContainerStyle={s.body}>
         <View style={s.inner}>
-          <View style={[s.catChip, { backgroundColor: cat.color + '33' }]}>
-            <Ionicons name={cat.icon} size={14} color={cat.color} />
-            <Text style={[s.catText, { color: cat.color }]}>{tx(`cat.${cat.id}`)}</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: space.md }}>
+            <View style={[s.catChip, { backgroundColor: cat.color + '33' }]}>
+              <Ionicons name={cat.icon} size={14} color={cat.color} />
+              <Text style={[s.catText, { color: cat.color }]}>{tx(`cat.${cat.id}`)}</Text>
+            </View>
+            <DifficultyTag difficulty={q.difficulty} />
           </View>
           <View style={s.questionCard}>
             <Text style={s.question}>{lq.question}</Text>
@@ -321,7 +405,7 @@ export default function DuelRoomScreen() {
           <View style={s.tiles}>
             {lq.answers.map((text, i) => {
               const tile = ANSWER_TILES[i];
-              const reveal = bothAnswered;
+              const reveal = allAnswered;
               const isCorrect = i === q.correct;
               const mine = myAnswer?.chosen === i;
               const dim = myAnswer && !mine && !(reveal && isCorrect);
@@ -349,7 +433,7 @@ export default function DuelRoomScreen() {
       <ConfirmDialog
         visible={confirmLeave}
         title={tx('duel.leaveTitle')}
-        message={tx('duel.leaveMsg')}
+        message={tx(activeOthers.length > 1 ? 'room.leaveMsg' : 'duel.leaveMsg')}
         confirmText={tx('duel.leave')}
         danger
         onCancel={() => setConfirmLeave(false)}
@@ -358,28 +442,13 @@ export default function DuelRoomScreen() {
     </SafeAreaView>
   );
 
-  function Player({ name, host }) {
+  function Player({ id }) {
     return (
       <View style={s.player}>
-        <View style={s.avatar}>
-          <Text style={s.avatarText}>{(name || '?')[0]?.toUpperCase()}</Text>
-        </View>
-        <Text style={s.playerName} numberOfLines={1}>{name}</Text>
-        {host ? <Ionicons name="star" size={14} color={t.goldText} /> : null}
+        <Avatar name={realName(id) || '?'} photo={photoOf(id)} size={52} />
+        <Text style={s.playerName} numberOfLines={1}>{nameOf(id)}</Text>
+        {id === duel.hostUid ? <Ionicons name="star" size={14} color={t.goldText} /> : null}
       </View>
-    );
-  }
-
-  function ScoreCard({ name, score: sc, correct, total, winner }) {
-    return (
-      <Card style={[s.scoreCard, winner && { borderColor: t.gold, borderWidth: 2 }]}>
-        {winner ? <Ionicons name="trophy" size={20} color={t.goldText} /> : <View style={{ height: 20 }} />}
-        <Text style={s.playerName} numberOfLines={1}>{name}</Text>
-        <Text style={s.cardScore}>{formatNumber(sc, lang)}</Text>
-        <Text style={s.muted}>
-          {tx('duel.correctN', { n: correct })} / {total}
-        </Text>
-      </Card>
     );
   }
 
@@ -395,11 +464,17 @@ const useStyles = makeStyles((t) => ({
   bigTitle: { color: t.text, fontSize: font.title, fontWeight: '900', marginTop: space.md, textAlign: 'center' },
   lobby: { padding: space.xl, alignItems: 'center', width: '100%', maxWidth: 520, alignSelf: 'center' },
   code: { fontSize: 48, fontWeight: '900', letterSpacing: 10, color: t.accentStrong, marginVertical: space.sm },
-  lobbyCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-around', alignSelf: 'stretch', paddingVertical: space.xl },
-  player: { alignItems: 'center', gap: 6, maxWidth: 140 },
+  lobbyCard: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'center', gap: space.lg, alignSelf: 'stretch', paddingVertical: space.xl },
+  roomInfo: { flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: space.md },
+  small: { color: t.muted, fontSize: font.small },
+  emptySeat: { width: 52, height: 52, borderRadius: 16, borderWidth: 2, borderStyle: 'dashed', borderColor: t.border, alignItems: 'center', justifyContent: 'center' },
+  rankList: { alignSelf: 'stretch', marginTop: space.lg, gap: space.sm },
+  rankRow: { flexDirection: 'row', alignItems: 'center', gap: space.md, paddingVertical: space.md },
+  place: { color: t.muted, fontWeight: '900', fontSize: font.large, width: 30 },
+  player: { alignItems: 'center', gap: 6, width: 96 },
   avatar: { width: 56, height: 56, borderRadius: 18, backgroundColor: t.gold, alignItems: 'center', justifyContent: 'center' },
   avatarText: { fontSize: 24, fontWeight: '900', color: '#1A1033' },
-  playerName: { color: t.text, fontWeight: '800', fontSize: font.medium, maxWidth: 140 },
+  playerName: { color: t.text, fontWeight: '800', fontSize: font.medium },
   vs: { color: t.muted, fontWeight: '900', fontSize: font.medium, marginHorizontal: space.md },
   joined: { color: t.correct, fontWeight: '800', marginTop: space.lg, textAlign: 'center' },
   readyLabel: { color: t.muted, fontWeight: '900', fontSize: font.large },
@@ -407,13 +482,13 @@ const useStyles = makeStyles((t) => ({
   readyNumber: { color: '#fff', fontSize: 64, fontWeight: '900' },
   top: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.lg, height: 56 },
   counter: { color: t.text, fontWeight: '900', fontSize: font.medium },
-  board: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.lg, marginBottom: space.md },
-  side: { flex: 1, borderRadius: 14, paddingVertical: space.sm, paddingHorizontal: space.md, borderBottomWidth: 4, borderBottomColor: 'rgba(0,0,0,0.25)' },
+  board: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm, paddingHorizontal: space.lg, marginBottom: space.md },
+  side: { flexGrow: 1, flexBasis: 110, borderRadius: 14, paddingVertical: space.sm, paddingHorizontal: space.md, borderBottomWidth: 4, borderBottomColor: 'rgba(0,0,0,0.25)' },
   sideName: { color: 'rgba(255,255,255,0.9)', fontWeight: '800', fontSize: font.small },
   sideScore: { color: '#fff', fontWeight: '900', fontSize: font.large },
   body: { padding: space.lg, paddingBottom: space.xl * 2 },
   inner: { width: '100%', maxWidth: 820, alignSelf: 'center' },
-  catChip: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, alignSelf: 'flex-start', marginBottom: space.md },
+  catChip: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, alignSelf: 'flex-start' },
   catText: { fontWeight: '800', fontSize: font.small },
   questionCard: { backgroundColor: t.surface, borderRadius: 20, paddingVertical: space.xl, paddingHorizontal: space.xl, borderWidth: 1, borderColor: t.border, marginBottom: space.lg },
   question: { color: t.text, fontSize: 21, fontWeight: '800', textAlign: 'center', lineHeight: 29 },
@@ -429,5 +504,5 @@ const useStyles = makeStyles((t) => ({
   resultSub: { color: 'rgba(255,255,255,0.92)', fontWeight: '700', marginTop: 4, textAlign: 'center' },
   scoreRow: { flexDirection: 'row', gap: space.md, alignSelf: 'stretch', marginTop: space.lg },
   scoreCard: { flex: 1, alignItems: 'center', gap: 4 },
-  cardScore: { color: t.goldText, fontSize: 30, fontWeight: '900' },
+  cardScore: { color: t.goldText, fontSize: font.large, fontWeight: '900' },
 }));

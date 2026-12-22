@@ -92,6 +92,43 @@ MFA (SMS veya doğrulama uygulaması) Firebase'de ücretli Identity Platform ger
 4. Web sürümünü güncelle: `npx expo export --platform web` ve `firebase deploy --only hosting`
 5. Soruları yükle (yönetici hesabıyla): `node scripts/import-questions.mjs`
 
+## 11. hafta geri bildirimlerinin karşılığı (sunum harici eklenenler, sürüm 1.2.0)
+
+| Geri bildirim / fikir | Uygulamadaki karşılığı |
+|---|---|
+| Bağlantı gönderildikten sonra e-posta adresi açıkça görünüyor | E-postalar her yerde maskeli: `pa*****@gmail.com` (Profil, "bağlantı gönderildi" mesajları, bağlantı sayfası). Bağlantı sayfası e-postayı kendisi doldurmaz; kullanıcı yazar |
+| E-postayı bilen biri bilerek hatalı şifre girip gerçek kullanıcıyı kilitleyebilir (3 dk, 6 dk, 1 hafta...) | Hatalı denemeler **hesabı değil, sadece o cihazı** bekletir (sayaç cihazda tutulur). Saldırganın cihazı bekler; gerçek kullanıcı kendi cihazından girer. Bekleyen cihazda **"Şifremi E-postayla Sıfırla"** düğmesi çıkar; sıfırlama bitince o cihazın beklemesi de kalkar. Firebase'in kendi "çok fazla deneme" engelinde de aynı düğme sunulur |
+| Şifremi unuttum ne olacak? | Giriş ekranında **Şifremi unuttum**: Firebase'in şifre sıfırlama e-postası (tek kullanımlık kod, 1 saat = 3.600 sn geçerli). Bağlantı Firebase'in sıfırlama sayfasını açar, "Devam" ile Kaboom!'a dönülür. Bir sonraki girişte uygulama yeni şifreyi kontrol eder (Firebase'in sunucu tarafındaki "şifre en son ne zaman değişti" bilgisiyle): son 5 şifreden biriyse veya kurallara uymuyorsa devam etmeden yeni şifre ister. Şifre sıfırlama isteyen, bekletilmiş bir cihaz yeni şifreyi günde 3 kez deneyebilir. Cevap, e-posta kayıtlı olsa da olmasa da aynıdır (kimin kayıtlı olduğu öğrenilemez). Profil'deki şifre değiştirme de aynı sayfayı kullanır |
+| Ad ve soyad tek alanda olmamalı (Ayşe Nur / Rümeysa Nur Öztürk gibi isimler karışıyor) | Kayıtta **Ad** ve **Soyad** ayrı alanlar; profilde `firstName` / `lastName` olarak saklanır ve Profil'den düzenlenebilir |
+| Sürüm notları / "neler yeni" | **Yenilikler** ekranı: yeni sürümden sonra bir kez açılır, Profil'den her zaman görülebilir (`src/changelog.js`) |
+| Kendi fikrim: aynı cihazda iki hesapla düello | Düello → **Aynı Cihaz**: 2. oyuncu sadece bu oyun için kendi hesabıyla girer (ayrı, bellekte tutulan ikinci Firebase oturumu; 1. oyuncu çıkış yapmaz). Sırayla cevaplanır, telefon el değiştirirken soru gizlenir; sonuç iki hesaba da kaydedilir. Hesabı olmayan arkadaş misafir oynayabilir |
+| Kendi fikrim: profil fotoğrafı | Profil → **Profil Fotoğrafı**: galeriden seç, ortadan kare kesilip 256×256 JPEG'e küçültülür (~20 KB) ve profile kaydedilir (ücretsiz planda Storage olmadığı için Firestore'da). **Fotoğrafı Kaldır** ile otomatik avatara dönülür. Düellolarda fotoğraf sadece "Adımı gizle" kapalıyken rakibe gösterilir |
+
+### Kurulum adımları (bir kez)
+
+1. Yeni paketler: `npx expo install expo-image-picker expo-image-manipulator`
+2. Firebase konsolunda ek ayar gerekmez: sıfırlama bağlantısı Firebase'in kendi sayfasını açar, "Devam" düğmesi Kaboom!'a döner. "Son 5 şifreden biri olamaz" ve şifre kuralları bir sonraki girişte kontrol edilir; uymuyorsa uygulama devam etmeden yeni şifre ister (`ForcedPasswordScreen`).
+3. Web sürümünü güncelle: `npx expo export --platform web` ve `firebase deploy --only hosting`
+4. (İsteğe bağlı) Yeni APK: `eas build -p android --profile preview`
+
+Not: Gerçek bir saldırıda hesabın sahibine "hatalı giriş denemesi" e-postası göndermek de iyi olur; bu, sunucu tarafı kod (Cloud Functions, ücretli Blaze planı) gerektirdiği için şimdilik eklenmedi.
+
+## 12. hafta geri bildirimlerinin karşılığı (sürüm 1.3.0)
+
+| Geri bildirim | Uygulamadaki karşılığı |
+|---|---|
+| Zor sorular daha çok puan versin | Hız puanı (500–1.000) zorlukla çarpılır: **Kolay ×1, Orta ×1,25, Zor ×1,5** (`DIFFICULTY_MULTIPLIER`, `src/config.js`). Soru ekranında zorluk etiketi, doğru cevapta "Zor soru: puan ×1,5" bilgisi görünür. Tekli oyun, online düello ve aynı cihaz düellosunda aynı kural |
+| Odaya kişi sınırı konabilsin | Düello odaları **2–6 kişilik**; odayı kuran kapasiteyi seçer (2, 3, 4, 6). Oda dolunca yeni katılım reddedilir (Firestore kuralları da sınırı kontrol eder). Oyunda tüm oyuncuların skorları canlı görünür, sonuçta sıralama listelenir. Çıkan oyuncu atlanır; 2'den az oyuncu kalırsa oyun biter |
+| Oda görünürlüğü (herkese açık / özel) | **Özel**: sadece kodu bilenler girer. **Herkese açık**: "Odaya Katıl" ekranındaki **Açık Odalar** listesinde görünür (bekleyen, yeri olan, son 2 saatte kurulmuş odalar) |
+| Skorlar ekranında başkalarının skorları da görünsün | Skorlar → **Liderlik Tablosu**: tüm oyuncuların en iyi skoru (ilk 20), genel veya kategoriye göre; toplam puan ve oyun sayısı. `leaderboard/{uid}` koleksiyonu: herkes okuyabilir, herkes sadece kendi kaydını yazar. İsim "Adımı gizle" ayarına göre maskelenir (`P**** B.`), e-posta veya fotoğraf paylaşılmaz. Misafir hesaplar tabloya eklenmez; hesap silinince kayıt da silinir |
+| Uygulamaya reklam doldurmayın | Kaboom! reklamsızdır; önce kullanıcı kazanmak hedefleniyor |
+
+### Kurulum adımları
+
+1. Firestore kurallarını yayınla (oda sınırı ve liderlik tablosu için): `firebase deploy --only firestore:rules`
+2. Web sürümünü güncelle: `npx expo export --platform web` ve `firebase deploy --only hosting`
+3. APK: `eas build -p android --profile preview`
+
 ## Firebase kurulumu (bir kez)
 
 Ücretsiz Spark planı yeterlidir.
@@ -178,6 +215,8 @@ App.js                    Ekran yönlendirme
 src/AppContext.js         Hesap, oyunlar, sorular, düello, dil ve tema (uygulama durumu)
 src/backend.js            Firebase ile tüm iletişim (giriş, Firestore, canlı düello, şifre değiştirme)
 src/passwordHistory.js    Son 5 şifrenin tuzlanmış özetleri (SHA-256)
+src/photo.js              Profil fotoğrafı seçme ve küçültme
+src/changelog.js          Yenilikler (sürüm notları)
 scripts/                  1.000 soruluk üretici ve Firestore'a aktarma betiği
 src/firebaseConfig.js     Firebase proje bilgileri (kurulum adım 4)
 firestore.rules           Firestore güvenlik kuralları
@@ -220,7 +259,6 @@ Yeni soruları eklemeden önce ikinci bir kaynakla doğrulayın.
 
 ## Bilinen sınırlar (sonraki sürüm)
 
-- Düello şimdilik 2 kişiliktir; daha kalabalık odalar sonraki adım.
 - Google ile giriş şimdilik misafir girişine yönlendirir; gerçek bağlantı için Google Cloud OAuth ayarı gerekir.
 - Kendi alan adı (ör. kaboom.com.tr) henüz bağlanmadı; site şimdilik `.web.app` adresinde.
 - Şifre değiştirme kuralları istemci tarafında uygulanır; tam güvenlik için aynı kontrol sunucuda (Cloud Functions, ücretli Blaze planı) yapılmalıdır.

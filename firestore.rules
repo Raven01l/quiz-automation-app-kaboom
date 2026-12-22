@@ -48,16 +48,32 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
-    // Live duels: anyone signed in can see a room by its code;
-    // only its two players can change it (or a new guest joining an empty seat)
+    // Live duel rooms (2–6 players): anyone signed in can see a room (by code, or in the public list);
+    // only players in the room can change it, and a new player can only add themselves to a
+    // waiting room that still has a free seat.
     match /duels/{code} {
       allow read: if signedIn();
-      allow create: if signedIn() && request.resource.data.hostUid == request.auth.uid;
+      allow create: if signedIn() && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.maxPlayers >= 2 && request.resource.data.maxPlayers <= 6
+        && request.resource.data.playerIds == [request.auth.uid];
       allow update: if signedIn() && (
-        resource.data.hostUid == request.auth.uid
-        || resource.data.guestUid == request.auth.uid
-        || (resource.data.guestUid == null && request.resource.data.guestUid == request.auth.uid)
+        request.auth.uid in resource.data.playerIds
+        || (resource.data.status == 'waiting'
+            && request.resource.data.playerIds.hasAll(resource.data.playerIds)
+            && request.resource.data.playerIds.size() == resource.data.playerIds.size() + 1
+            && request.auth.uid in request.resource.data.playerIds
+            && request.resource.data.playerIds.size() <= resource.data.maxPlayers
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['playerIds', 'players']))
       );
+    }
+
+    // Leaderboard (week-12): everyone signed in can see it; each player writes only their own entry
+    match /leaderboard/{uid} {
+      allow read: if signedIn();
+      allow write: if signedIn() && request.auth.uid == uid
+        && request.resource.data.best is number && request.resource.data.name is string
+        && request.resource.data.name.size() <= 60;
+      allow delete: if signedIn() && request.auth.uid == uid;
     }
 
     // "Why are you leaving?" answers: write-only, no user id stored

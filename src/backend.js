@@ -16,9 +16,10 @@ import {
   reauthenticateWithCredential,
   updatePassword,
   deleteUser,
-  sendSignInLinkToEmail,
-  isSignInWithEmailLink,
-  signInWithEmailLink,
+  sendPasswordResetEmail,
+  verifyPasswordResetCode,
+  confirmPasswordReset,
+  inMemoryPersistence,
 } from 'firebase/auth';
 import {
   getFirestore,
@@ -39,8 +40,9 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { firebaseConfig } from './firebaseConfig';
-import { isRecent, randomHex, withPassword } from './passwordHistory';
-import { PW_LINK_MINUTES, WEB_URL } from './config';
+import { hashPassword, isRecent, randomHex, withPassword } from './passwordHistory';
+import { WEB_URL } from './config';
+import { addToEntry, checkPassword } from './utils';
 
 export const isConfigured = Boolean(firebaseConfig.apiKey && !firebaseConfig.apiKey.includes('PASTE'));
 
@@ -62,6 +64,23 @@ if (isConfigured) {
   db = getFirestore(app);
 }
 
+// Second player on the same device (week-11 idea): a separate Firebase app with its own login,
+// kept only in memory, so player 1 stays signed in on this device.
+let p2 = null;
+function playerTwoApp() {
+  if (!p2) {
+    const app2 = getApps().find((a) => a.name === 'player2') || initializeApp(firebaseConfig, 'player2');
+    let auth2;
+    try {
+      auth2 = initializeAuth(app2, { persistence: inMemoryPersistence });
+    } catch {
+      auth2 = getAuth(app2);
+    }
+    p2 = { auth: auth2, db: getFirestore(app2) };
+  }
+  return p2;
+}
+
 // Errors carry a short code that AppContext turns into a translated message
 function fail(code) {
   const e = new Error(code);
@@ -81,10 +100,49 @@ async function readSecurity(uid) {
 async function rememberPassword(uid, password) {
   try {
     const sec = await readSecurity(uid);
-    await setDoc(securityRef(uid), withPassword(password, sec), { merge: true });
+    await setDoc(securityRef(uid), { ...withPassword(password, sec), pwSetAt: await pwStamp(), mustChange: null }, { merge: true });
   } catch (e) {
     console.warn('Password history not saved', e?.code || e);
   }
+}
+
+// When Firebase last changed this account's password (ms), from Firebase's public accounts:lookup API.
+// null if it can't be read; logIn then falls back to comparing with the newest saved password.
+async function passwordUpdatedAt(user) {
+  try {
+    const token = await user.getIdToken();
+    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${auth.app.options.apiKey}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: token }),
+    });
+    const data = await res.json();
+    const at = Number(data?.users?.[0]?.passwordUpdatedAt);
+    return at > 0 ? at : null;
+  } catch {
+    return null;
+  }
+}
+
+// Firebase's own time of the last password change (not the phone's clock, which can be wrong)
+async function pwStamp() {
+  return (auth.currentUser && (await passwordUpdatedAt(auth.currentUser))) || Date.now();
+}
+
+// Adds one finished game to a player's leaderboard entry (read-modify-write in a transaction)
+async function addToLeaderboard(database, uid, game, name) {
+  if (!game || game.category === 'review') return;
+  const ref = doc(database, 'leaderboard', uid);
+  await runTransaction(database, async (tx) => {
+    const snap = await tx.get(ref);
+    const entry = snap.exists() ? snap.data() : { best: 0, total: 0, games: 0, cat: {} };
+    tx.set(ref, { ...addToEntry({ ...entry }, game), name });
+  });
+}
+
+// Players still in the game (not left)
+function activePlayers(d) {
+  return (d.playerIds || []).filter((p) => !d.players?.[p]?.left);
 }
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I to avoid mix-ups
@@ -109,11 +167,45 @@ export const backend = {
     return cred.user.uid;
   },
 
+  // Returns { mustChange: true, reason } when the password was reset on Firebase's own page to one of
+  // the last 5 passwords ('recent') or to one that breaks the app's rules ('rules'); the app then asks for a new one before anything else (see ForcedPasswordScreen).
   async logIn({ email, password }) {
     const cred = await signInWithEmailAndPassword(auth, email, password);
+    const uid = cred.user.uid;
+    const sec = await readSecurity(uid).catch(() => null);
     // Accounts made before the password history existed start their history here
-    const sec = await readSecurity(cred.user.uid).catch(() => null);
-    if (!sec?.history?.length) await rememberPassword(cred.user.uid, password);
+    if (!sec?.history?.length) {
+      await rememberPassword(uid, password);
+      return { mustChange: false };
+    }
+    const hash = hashPassword(password, sec.salt);
+    const updatedAt = await passwordUpdatedAt(cred.user);
+    // Was the password changed outside the app (Firebase's reset page) since we last saved it?
+    const changedOutside = updatedAt && sec.pwSetAt ? updatedAt > sec.pwSetAt + 2000 : hash !== sec.history[0];
+    // Nothing changed since the last check: a pending "choose a new password" still stands
+    if (!changedOutside) return sec.mustChange ? { mustChange: true, reason: sec.mustChange } : { mustChange: false };
+    const reason = sec.history.includes(hash) ? 'recent' : !checkPassword(password).valid ? 'rules' : null;
+    if (reason) {
+      await setDoc(securityRef(uid), { mustChange: reason }, { merge: true }).catch(() => {});
+      return { mustChange: true, reason };
+    }
+    await rememberPassword(uid, password);
+    return { mustChange: false };
+  },
+
+  // After a reopen of the app: is this account still waiting for a new password?
+  async mustChangePassword(uid) {
+    const sec = await readSecurity(uid).catch(() => null);
+    return sec?.mustChange || null; // 'recent' | 'rules' | null
+  },
+
+  // Sets a new password for the signed-in user (rules + not one of the last 5)
+  async setNewPassword(next) {
+    const u = auth.currentUser;
+    const sec = await readSecurity(u.uid);
+    if (isRecent(next, sec)) fail('pw/recent');
+    await updatePassword(u, next);
+    await setDoc(securityRef(u.uid), { ...withPassword(next, sec), pwSetAt: await pwStamp(), mustChange: null, pwChange: null }, { merge: true });
   },
 
   async guest() {
@@ -129,65 +221,62 @@ export const backend = {
     await reauthenticateWithCredential(u, EmailAuthProvider.credential(u.email, password));
   },
 
-  // ---------- Password change, step 1 (in the app) ----------
-  // Knowing the password is not enough (someone may have seen it, or the laptop was left open):
-  // after the current password we email a one-time link that is valid for 60 minutes.
+  // ---------- Password reset (week 8 + week 11 feedback) ----------
+  // Firebase's own reset links: one-time codes that expire after 1 hour (3,600 s).
+  // The link opens Firebase's reset page; its "Continue" button comes back to Kaboom! (WEB_URL).
+  // Firebase's page can't check our "not one of the last 5" rule, so it is checked at the next
+  // sign-in (logIn above). If the action URL is ever pointed at our web app in the console,
+  // PasswordLinkScreen handles the link inside the app instead; both ways work.
+
+  // From Profile: knowing the password is not enough (someone may have seen it, or the laptop
+  // was left open); the change itself happens through the link sent to the owner's inbox.
   async requestPasswordChange(current) {
     const u = auth.currentUser;
     await backend.reauth(current);
-    const sec = await readSecurity(u.uid);
-    const token = randomHex(16);
     // The current password goes into the history too, so it can't simply be chosen again
-    const patch = { ...withPassword(current, sec), pwChange: { token, requestedAt: Date.now() } };
-    await setDoc(securityRef(u.uid), patch, { merge: true });
-    // The email address is not put in the link (Firebase advice): the same browser remembers it,
-    // on another device the user types it again, which is one more check.
-    await sendSignInLinkToEmail(auth, u.email, { url: `${WEB_URL}/?pwchange=${token}`, handleCodeInApp: true });
-    try {
-      globalThis.localStorage?.setItem('kaboom:pwEmail', u.email);
-    } catch {}
-    return { email: u.email, minutes: PW_LINK_MINUTES };
-  },
-
-  // ---------- Password change, step 2 (the emailed link opens the web version) ----------
-  // Returns { token, email } when the current page was opened from such a link
-  readPasswordLink(href) {
-    if (!href || !isSignInWithEmailLink(auth, href)) return null;
-    const url = new URL(href);
-    const cont = url.searchParams.get('continueUrl');
-    const token = url.searchParams.get('pwchange') || (cont ? new URL(cont).searchParams.get('pwchange') : null);
-    if (!token) return null;
-    let email = '';
-    try {
-      email = globalThis.localStorage?.getItem('kaboom:pwEmail') || '';
-    } catch {}
-    return { token, email };
-  },
-
-  // Signs in with the link, then checks that the request is ours, unused and under 60 minutes old
-  async openPasswordLink(href, email, token) {
-    const cred = await signInWithEmailLink(auth, email, href);
-    const sec = await readSecurity(cred.user.uid);
-    const req = sec?.pwChange;
-    if (!req || req.token !== token) fail('pw/link-used');
-    if (Date.now() - req.requestedAt > PW_LINK_MINUTES * 60 * 1000) fail('pw/link-expired');
-    return cred.user.email;
-  },
-
-  async finishPasswordChange(token, next) {
-    const u = auth.currentUser;
-    if (!u) fail('pw/link-used');
     const sec = await readSecurity(u.uid);
-    const req = sec?.pwChange;
-    if (!req || req.token !== token) fail('pw/link-used');
-    if (Date.now() - req.requestedAt > PW_LINK_MINUTES * 60 * 1000) fail('pw/link-expired');
+    await setDoc(securityRef(u.uid), withPassword(current, sec), { merge: true });
+    await sendPasswordResetEmail(auth, u.email, { url: WEB_URL });
+    return { email: u.email };
+  },
+
+  // "Şifremi unuttum" and the paused-device button. The answer is the same whether or not
+  // the address has an account, so nobody can use it to find out who is registered.
+  async sendPasswordReset(email) {
+    try {
+      await sendPasswordResetEmail(auth, email, { url: WEB_URL });
+    } catch (e) {
+      if (e?.code !== 'auth/user-not-found') throw e;
+    }
+  },
+
+  // Returns { oobCode } when the page was opened from a reset email
+  readResetLink(href) {
+    if (!href) return null;
+    const url = new URL(href);
+    if (url.searchParams.get('mode') !== 'resetPassword') return null;
+    const oobCode = url.searchParams.get('oobCode');
+    return oobCode ? { oobCode } : null;
+  },
+
+  // Checks the code is real, unused and not expired; returns the account's email
+  checkResetCode: (oobCode) => verifyPasswordResetCode(auth, oobCode),
+
+  // Sets the new password. The last-5 history can only be read while signed in, so the code is
+  // first used with a random temporary password, the user is signed in with it, and only then is
+  // the chosen password checked and set. If it is one of the last 5, nothing is set and the user
+  // stays here (signed in) to choose another one: the code can't be used twice.
+  async finishReset(oobCode, email, next, codeUsed = false) {
+    if (!codeUsed) {
+      const temp = `${randomHex(12)}Kb9!`;
+      await confirmPasswordReset(auth, oobCode, temp);
+      await signInWithEmailAndPassword(auth, email, temp);
+    }
+    const u = auth.currentUser;
+    const sec = await readSecurity(u.uid);
     if (isRecent(next, sec)) fail('pw/recent');
     await updatePassword(u, next);
-    // The link is single-use: remove the request and save the new password in the history
-    await setDoc(securityRef(u.uid), { ...withPassword(next, sec), pwChange: null }, { merge: true });
-    try {
-      globalThis.localStorage?.removeItem('kaboom:pwEmail');
-    } catch {}
+    await setDoc(securityRef(u.uid), { ...withPassword(next, sec), pwSetAt: await pwStamp(), mustChange: null, pwChange: null }, { merge: true });
   },
 
   // Deletes games, profile and the login itself. Email users must confirm their password first.
@@ -201,8 +290,30 @@ export const backend = {
       await batch.commit();
     }
     await deleteDoc(securityRef(uid)).catch(() => {});
+    await deleteDoc(doc(db, 'leaderboard', uid)).catch(() => {});
     await deleteDoc(doc(db, 'users', uid));
     await deleteUser(auth.currentUser);
+  },
+
+  // ---------- Second player on the same device ----------
+  async playerTwoLogIn(email, password) {
+    const { auth: a2, db: d2 } = playerTwoApp();
+    const cred = await signInWithEmailAndPassword(a2, email, password);
+    const snap = await getDoc(doc(d2, 'users', cred.user.uid));
+    if (!snap.exists()) {
+      await signOut(a2);
+      fail('link/no-account');
+    }
+    const prof = snap.data();
+    return { uid: cred.user.uid, fullName: prof.fullName, photo: prof.photo || null, hideName: prof.prefs?.hideName !== false };
+  },
+  async playerTwoSaveGame(uid, game, name) {
+    const d2 = playerTwoApp().db;
+    await setDoc(doc(d2, 'users', uid, 'games', game.id), game);
+    await addToLeaderboard(d2, uid, game, name).catch((e) => console.warn('Leaderboard not updated', e?.code || e));
+  },
+  async playerTwoLogOut() {
+    if (p2) await signOut(p2.auth).catch(() => {});
   },
 
   // ---------- Profile ----------
@@ -219,6 +330,19 @@ export const backend = {
     return snap.docs.map((d) => d.data());
   },
   addGame: (uid, game) => setDoc(doc(db, 'users', uid, 'games', game.id), game),
+
+  // ---------- Leaderboard (week-12 feedback) ----------
+  // leaderboard/{uid}: { name (already masked if the player hides it), best, total, games, cat: { id: best } }.
+  // Everyone signed in can read it; each player can only write their own entry.
+  setLeaderboard: (uid, entry) => setDoc(doc(db, 'leaderboard', uid), entry),
+  addToLeaderboard: (uid, game, name) => addToLeaderboard(db, uid, game, name),
+  setLeaderboardName: (uid, name) => updateDoc(doc(db, 'leaderboard', uid), { name }),
+  // Top players, by best single game overall or in one category
+  async listLeaderboard(category = 'all', size = 20) {
+    const field = category === 'all' ? 'best' : `cat.${category}`;
+    const snap = await getDocs(query(collection(db, 'leaderboard'), orderBy(field, 'desc'), limit(size)));
+    return snap.docs.map((d) => ({ ...d.data(), uid: d.id, score: category === 'all' ? d.data().best : d.data().cat?.[category] || 0 })).filter((r) => r.games > 0);
+  },
 
   // ---------- Questions ----------
   async listApprovedQuestions() {
@@ -250,31 +374,61 @@ export const backend = {
   // ---------- Feedback (anonymous: no user id is stored) ----------
   sendFeedback: (data) => addDoc(collection(db, 'feedback'), data),
 
-  // ---------- Live duels ----------
+  // ---------- Live duels (rooms) ----------
+  // Week-12 feedback: a room holds 2–6 players (the creator sets the limit) and is either
+  // private (join only with the code) or public (listed under "Açık Odalar" for anyone signed in).
+  // duels/<code>: { hostUid, maxPlayers, visibility, playerIds: [uid], players: { uid: { name, photo, left } },
+  //                 status: waiting | playing | finished | abandoned, current, questions, answers: { uid: { i: answer } } }
   async createDuel(data) {
     for (let tries = 0; tries < 5; tries++) {
       const code = randomCode();
       const ref = doc(db, 'duels', code);
       const exists = (await getDoc(ref)).exists();
       if (!exists) {
-        await setDoc(ref, { ...data, code, guestUid: null, guestName: null, status: 'waiting', current: 0, answers: {}, createdAt: Date.now() });
+        const host = { name: data.hostName, photo: data.hostPhoto || null, left: false };
+        await setDoc(ref, {
+          ...data,
+          code,
+          maxPlayers: Math.min(6, Math.max(2, data.maxPlayers || 2)),
+          visibility: data.visibility === 'public' ? 'public' : 'private',
+          playerIds: [data.hostUid],
+          players: { [data.hostUid]: host },
+          status: 'waiting',
+          current: 0,
+          answers: {},
+          createdAt: Date.now(),
+        });
         return code;
       }
     }
     fail('duel/try-again');
   },
 
-  async joinDuel(code, uid, name) {
+  async joinDuel(code, uid, name, photo = null) {
     const ref = doc(db, 'duels', code);
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) fail('duel/not-found');
       const d = snap.data();
-      if (d.hostUid === uid) fail('duel/own-room');
-      if (d.guestUid && d.guestUid !== uid) fail('duel/full');
-      if (d.status !== 'waiting' && d.guestUid !== uid) fail('duel/started');
-      tx.update(ref, { guestUid: uid, guestName: name, status: 'ready' });
+      const ids = d.playerIds || [];
+      if (ids.includes(uid)) {
+        if (d.players?.[uid]?.left) fail('duel/started');
+        return; // already in the room (e.g. opened the room again)
+      }
+      if (d.status !== 'waiting') fail('duel/started');
+      if (ids.length >= (d.maxPlayers || 2)) fail('duel/full');
+      tx.update(ref, { playerIds: [...ids, uid], [`players.${uid}`]: { name, photo, left: false } });
     });
+  },
+
+  // Public rooms that are still waiting for players (newest first, last 2 hours)
+  async listPublicDuels() {
+    const snap = await getDocs(query(collection(db, 'duels'), where('visibility', '==', 'public'), where('status', '==', 'waiting'), limit(30)));
+    const since = Date.now() - 2 * 60 * 60000;
+    return snap.docs
+      .map((d) => d.data())
+      .filter((d) => d.createdAt > since && (d.playerIds || []).length < (d.maxPlayers || 2))
+      .sort((a, b) => b.createdAt - a.createdAt);
   },
 
   watchDuel(code, callback, onError) {
@@ -289,8 +443,8 @@ export const backend = {
 
   submitDuelAnswer: (code, uid, index, answer) => updateDoc(doc(db, 'duels', code), { [`answers.${uid}.${index}`]: answer }),
 
-  // Moves both players to the next question. Safe to call from both phones:
-  // the transaction only advances once. With force, missing answers count as timeouts.
+  // Moves everyone to the next question. Safe to call from every phone: the transaction only
+  // advances once. Players who left are skipped; with force, missing answers count as timeouts.
   async advanceDuel(code, index, force = false) {
     const ref = doc(db, 'duels', code);
     await runTransaction(db, async (tx) => {
@@ -298,8 +452,8 @@ export const backend = {
       if (!snap.exists()) return;
       const d = snap.data();
       if (d.status !== 'playing' || d.current !== index) return;
-      const players = [d.hostUid, d.guestUid];
-      const missing = players.filter((p) => !d.answers?.[p]?.[index]);
+      const active = activePlayers(d);
+      const missing = active.filter((p) => !d.answers?.[p]?.[index]);
       if (missing.length && !force) return;
       const patch = {};
       missing.forEach((p) => {
@@ -314,5 +468,27 @@ export const backend = {
     });
   },
 
-  leaveDuel: (code, uid) => updateDoc(doc(db, 'duels', code), { status: 'abandoned', leftBy: uid }),
+  // Leaving: the host closes a room that hasn't started; a guest just frees their seat.
+  // During a game the player is marked as left; when fewer than 2 players remain, the game ends.
+  async leaveDuel(code, uid) {
+    const ref = doc(db, 'duels', code);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const d = snap.data();
+      if (d.status === 'waiting') {
+        if (d.hostUid === uid) {
+          tx.update(ref, { status: 'abandoned', leftBy: uid });
+        } else {
+          const players = { ...d.players };
+          delete players[uid];
+          tx.update(ref, { playerIds: (d.playerIds || []).filter((p) => p !== uid), players });
+        }
+        return;
+      }
+      if (d.status !== 'playing') return;
+      const left = activePlayers(d).filter((p) => p !== uid);
+      tx.update(ref, left.length < 2 ? { [`players.${uid}.left`]: true, status: 'abandoned', leftBy: uid } : { [`players.${uid}.left`]: true });
+    });
+  },
 };

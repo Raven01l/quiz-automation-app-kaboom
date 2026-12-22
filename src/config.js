@@ -1,3 +1,6 @@
+// Shown in "Yenilikler" (what's new); keep in step with app.json "version"
+export const APP_VERSION = '1.3.0';
+
 // Display names come from i18n.js ("cat.<id>")
 export const CATEGORIES = {
   science: { id: 'science', icon: 'flask', color: '#0EA5E9' }, // "Bilim ve Doğa" (science + nature, merged in week 8)
@@ -27,8 +30,10 @@ export const TIME_LIMITS = [10, 20, 30]; // seconds per question
 export const DEFAULT_TIME_LIMIT = 20;
 
 // Scoring: a correct answer is worth 500–1,000 points depending on speed,
+// times the question's difficulty (week-12 feedback: harder questions are worth more),
 // plus a streak bonus of 100 points per extra correct answer in a row (max 500).
 export const MAX_POINTS = 1000;
+export const DIFFICULTY_MULTIPLIER = { 1: 1, 2: 1.25, 3: 1.5 }; // Kolay ×1, Orta ×1.25, Zor ×1.5
 export const STREAK_BONUS = 100;
 export const MAX_STREAK_BONUS = 500;
 

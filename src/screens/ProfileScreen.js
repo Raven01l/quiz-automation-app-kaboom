@@ -3,21 +3,28 @@ import { Pressable, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useApp } from '../AppContext';
 import Shell from '../components/Shell';
-import { Button, Card, SectionTitle, Title } from '../components/ui';
+import { Avatar, Button, Card, SectionTitle, Title } from '../components/ui';
 import { THEMES, font, makeStyles, space, useTheme } from '../theme';
-import { dayStreak, formatDate, formatNumber, levelInfo, maskName } from '../utils';
+import { dayStreak, formatDate, formatNumber, levelInfo, maskEmail, maskName, splitName } from '../utils';
+import { pickProfilePhoto } from '../photo';
 import { badgeStatus } from '../badges';
 import DeleteAccountModal from '../components/DeleteAccountModal';
 import { LangSwitch } from './AuthScreen';
 
 export default function ProfileScreen() {
-  const { user, prefs, updatePrefs, requestPasswordChange, games, totalPoints, tx, lang, setLang, holidays, activeHoliday, startHoliday, endHoliday } = useApp();
+  const { user, prefs, updatePrefs, requestPasswordChange, updateName, setPhoto, setShowWhatsNew, games, totalPoints, tx, lang, setLang, holidays, activeHoliday, startHoliday, endHoliday } = useApp();
   const t = useTheme();
   const s = useStyles();
   const [current, setCurrent] = useState('');
   const [message, setMessage] = useState(null);
   const [sending, setSending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const names = splitName(user);
+  const [first, setFirst] = useState(names.first);
+  const [last, setLast] = useState(names.last);
+  const [nameMsg, setNameMsg] = useState(null);
+  const [photoMsg, setPhotoMsg] = useState('');
+  const [photoBusy, setPhotoBusy] = useState(false);
   const demo = user.isAnonymous;
 
   // Statistics moved here from the Home screen (week-7 feedback)
@@ -52,26 +59,70 @@ export default function ProfileScreen() {
     setSending(false);
     if (res.error) setMessage({ error: true, text: res.error });
     else {
-      setMessage({ error: false, text: tx('pw.sent', { e: res.email, m: res.minutes }) });
+      setMessage({ error: false, text: tx('pw.sent', { e: maskEmail(res.email), m: res.minutes }) });
       setCurrent('');
     }
+  }
+
+  async function saveName() {
+    const err = await updateName(first, last);
+    setNameMsg(err ? { error: true, text: err } : { error: false, text: tx('prof.saved') });
+  }
+
+  // Week-11 idea: your own photo, or the automatic avatar if you don't add one
+  async function choosePhoto() {
+    setPhotoMsg('');
+    setPhotoBusy(true);
+    const res = await pickProfilePhoto();
+    if (res.photo) await setPhoto(res.photo);
+    else if (res.error) setPhotoMsg(tx(res.error === 'permission' ? 'photo.permission' : 'photo.err'));
+    setPhotoBusy(false);
   }
 
   return (
     <Shell>
       <Title>{tx('prof.title')}</Title>
       <Card style={s.identity}>
-        <View style={s.avatar}>
-          <Text style={s.avatarText}>{user.fullName[0]?.toUpperCase()}</Text>
-        </View>
+        <Avatar name={user.fullName} photo={user.photo} size={64} tilt />
         <View style={{ flex: 1 }}>
           <Text style={s.name}>{prefs.hideName ? maskName(user.fullName) : user.fullName}</Text>
-          <Text style={s.muted}>{user.email || tx('prof.guest')}</Text>
+          <Text style={s.muted}>{user.email ? tx('prof.emailHidden', { e: maskEmail(user.email) }) : tx('prof.guest')}</Text>
           <Text style={s.muted}>
             {tx('prof.meta', { d: formatDate(user.createdAt, lang), l: levelInfo(totalPoints).level, g: games.length === 1 ? tx('gamesOne') : tx('gamesN', { n: games.length }), p: formatNumber(totalPoints, lang) })}
           </Text>
         </View>
       </Card>
+
+      <Button title={tx('new.open')} icon="sparkles" small variant="soft" onPress={() => setShowWhatsNew(true)} style={{ alignSelf: 'flex-start', marginTop: space.md }} />
+
+      <SectionTitle>{tx('photo.title')}</SectionTitle>
+      <Card style={s.identity}>
+        <Avatar name={user.fullName} photo={user.photo} size={72} />
+        <View style={{ flex: 1 }}>
+          <Text style={s.muted}>{tx('photo.sub')}</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.sm, marginTop: space.md }}>
+            <Button title={tx(user.photo ? 'photo.change' : 'photo.pick')} icon="image" small onPress={choosePhoto} disabled={photoBusy} />
+            {user.photo ? <Button title={tx('photo.remove')} icon="trash-outline" small variant="secondary" onPress={() => setPhoto(null)} disabled={photoBusy} /> : null}
+          </View>
+          {photoMsg ? <Text style={{ color: t.wrong, marginTop: space.sm, fontSize: font.small }}>{photoMsg}</Text> : null}
+          <Text style={[s.muted, { marginTop: space.sm }]}>{tx('photo.privacy')}</Text>
+        </View>
+      </Card>
+
+      {!demo ? (
+        <>
+          <SectionTitle>{tx('prof.nameTitle')}</SectionTitle>
+          <Card>
+            <Text style={[s.muted, { marginBottom: space.md }]}>{tx('prof.nameSub')}</Text>
+            <View style={{ flexDirection: 'row', gap: space.sm }}>
+              <TextInput style={[s.input, { flex: 1 }]} value={first} onChangeText={(v) => { setFirst(v); setNameMsg(null); }} placeholder={tx('auth.firstName')} placeholderTextColor={t.muted} autoCapitalize="words" accessibilityLabel={tx('auth.firstName')} />
+              <TextInput style={[s.input, { flex: 1 }]} value={last} onChangeText={(v) => { setLast(v); setNameMsg(null); }} placeholder={tx('auth.lastName')} placeholderTextColor={t.muted} autoCapitalize="words" accessibilityLabel={tx('auth.lastName')} />
+            </View>
+            {nameMsg ? <Text style={{ color: nameMsg.error ? t.wrong : t.correct, marginBottom: space.sm }}>{nameMsg.text}</Text> : null}
+            <Button title={tx('prof.save')} icon="checkmark" small onPress={saveName} style={{ alignSelf: 'flex-start' }} />
+          </Card>
+        </>
+      ) : null}
 
       <SectionTitle>{tx('prof.stats')}</SectionTitle>
       <Card style={{ paddingVertical: space.sm }}>

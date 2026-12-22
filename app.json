@@ -2,13 +2,13 @@
   "expo": {
     "name": "Kaboom!",
     "slug": "kaboom",
-    "version": "1.1.0",
+    "version": "1.3.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "backgroundColor": "#F6F4FF",
     "android": {
       "package": "com.kaboom.quiz",
-      "versionCode": 2,
+      "versionCode": 4,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#7C3AED"
@@ -31,6 +31,15 @@
       "eas": {
         "projectId": "2959e06a-3a15-4243-9199-f067de01e0cc"
       }
-    }
+    },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Kaboom! profil fotoğrafını seçebilmen için galerine erişir.",
+          "cameraPermission": false
+        }
+      ]
+    ]
   }
 }

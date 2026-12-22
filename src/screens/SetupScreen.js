@@ -75,6 +75,7 @@ export default function SetupScreen() {
           <Chip key={d} label={tx(`diff.${d}`)} selected={difficulty === d} onPress={() => setDifficulty(d)} />
         ))}
       </View>
+      <Text style={[s.muted, { marginTop: -4, marginBottom: space.md }]}>{tx('setup.diffNote')}</Text>
 
       <SectionTitle>{tx('setup.time')}</SectionTitle>
       <View style={s.row}>

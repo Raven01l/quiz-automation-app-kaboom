@@ -5,7 +5,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useApp } from '../AppContext';
 import { font, makeStyles, space, useTheme } from '../theme';
 import { maskName } from '../utils';
-import { ConfirmDialog, Logo } from './ui';
+import { ConfirmDialog, Logo, Avatar } from './ui';
 
 export const MENU = [
   { screen: 'Home', icon: 'home' },
@@ -69,9 +69,7 @@ function TopBar({ wide, openMenu }) {
       {!wide ? <Logo small /> : <View />}
       <Pressable onPress={() => navigate('Profile')} style={s.profile} accessibilityLabel={tx('profile')}>
         {wide ? <Text style={s.profileName}>{name}</Text> : null}
-        <View style={s.avatar}>
-          <Text style={s.avatarText}>{user.fullName[0]?.toUpperCase()}</Text>
-        </View>
+        <Avatar name={user.fullName} photo={user.photo} size={38} />
       </Pressable>
     </View>
   );

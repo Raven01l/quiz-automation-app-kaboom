@@ -10,11 +10,12 @@ import { LANGS } from '../i18n';
 import { checkPassword } from '../utils';
 
 export default function AuthScreen() {
-  const { logIn, signUp, guestLogIn, tx, lang, setLang, questions } = useApp();
+  const { logIn, signUp, guestLogIn, sendPasswordReset, tx, lang, setLang, questions } = useApp();
   const t = useTheme();
   const s = useStyles();
-  const [mode, setMode] = useState('login'); // login | signup
-  const [fullName, setFullName] = useState('');
+  const [mode, setMode] = useState('login'); // login | signup | forgot
+  const [first, setFirst] = useState('');
+  const [last, setLast] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
@@ -22,6 +23,8 @@ export default function AuthScreen() {
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [googleOpen, setGoogleOpen] = useState(false);
   const [error, setError] = useState('');
+  const [offerLink, setOfferLink] = useState(false); // wrong-password pause: offer a reset email
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const pw = checkPassword(password);
 
@@ -33,12 +36,43 @@ export default function AuthScreen() {
     if (err) setError(err);
   }
 
+  function switchMode(k) {
+    setMode(k);
+    setError('');
+    setNotice('');
+    setOfferLink(false);
+  }
+
   async function submit() {
     setError('');
+    setNotice('');
     setBusy(true);
-    const err = mode === 'login' ? await logIn({ email, password }) : await signUp({ fullName, email, password, consent });
+    if (mode === 'login') {
+      const res = await logIn({ email, password });
+      setBusy(false);
+      if (res) {
+        setError(res.error);
+        setOfferLink(Boolean(res.offerLink));
+      }
+      return;
+    }
+    const err = await signUp({ first, last, email, password, consent });
     setBusy(false);
     if (err) setError(err);
+  }
+
+  // One-time password reset email ("Şifremi unuttum", or when this device is paused)
+  async function resetEmail() {
+    setError('');
+    setNotice('');
+    setBusy(true);
+    const res = await sendPasswordReset(email);
+    setBusy(false);
+    if (res.error) setError(res.error);
+    else {
+      setNotice(res.text);
+      setOfferLink(false);
+    }
   }
 
   return (
@@ -66,62 +100,90 @@ export default function AuthScreen() {
                 ['login', tx('auth.login')],
                 ['signup', tx('auth.signup')],
               ].map(([k, label]) => (
-                <Pressable key={k} onPress={() => { setMode(k); setError(''); }} style={[s.tab, mode === k && s.tabOn]}>
-                  <Text style={[s.tabText, mode === k && { color: t.text }]}>{label}</Text>
+                <Pressable key={k} onPress={() => switchMode(k)} style={[s.tab, (mode === k || (k === 'login' && mode === 'forgot')) && s.tabOn]}>
+                  <Text style={[s.tabText, (mode === k || (k === 'login' && mode === 'forgot')) && { color: t.text }]}>{label}</Text>
                 </Pressable>
               ))}
             </View>
 
-            <Button title={tx('auth.google')} variant="secondary" icon="logo-google" onPress={() => setGoogleOpen(true)} />
-            <View style={s.divider}>
-              <View style={s.line} />
-              <Text style={s.dividerText}>{tx('auth.orEmail')}</Text>
-              <View style={s.line} />
-            </View>
-
-            {mode === 'signup' ? <Field label={tx('auth.fullName')} value={fullName} onChange={setFullName} placeholder={tx('auth.fullNamePh')} capitalize="words" /> : null}
-            <Field label={tx('auth.email')} value={email} onChange={setEmail} placeholder={tx('auth.emailPh')} keyboard="email-address" />
-            <View>
-              <Field label={tx('auth.password')} value={password} onChange={setPassword} placeholder={tx('auth.passwordPh')} secure={!showPw} />
-              <Pressable style={s.eye} onPress={() => setShowPw(!showPw)} accessibilityLabel={tx('auth.showPw')}>
-                <Ionicons name={showPw ? 'eye-off-outline' : 'eye-outline'} size={20} color={t.muted} />
-              </Pressable>
-            </View>
-
-            {mode === 'signup' ? (
+            {mode === 'forgot' ? (
               <>
-                <View style={{ marginBottom: space.md }}>
-                  {pw.rules.map((r) => (
-                    <View key={r.key} style={s.rule}>
-                      <Ionicons name={r.ok ? 'checkmark-circle' : 'ellipse-outline'} size={16} color={r.ok ? t.correct : t.muted} />
-                      <Text style={[s.ruleText, r.ok && { color: t.correct }]}>{tx(r.key)}</Text>
-                    </View>
-                  ))}
-                </View>
-                <Pressable style={s.consent} onPress={() => setConsent(!consent)}>
-                  <Ionicons name={consent ? 'checkbox' : 'square-outline'} size={22} color={consent ? t.accentStrong : t.muted} />
-                  <Text style={s.consentText}>
-                    {tx('auth.consentA')}
-                    <Text style={s.link} onPress={() => setPrivacyOpen(true)}>
-                      {tx('auth.consentLink')}
-                    </Text>
-                    {tx('auth.consentB')}
-                  </Text>
+                <Text style={s.forgotTitle}>{tx('link.forgotTitle')}</Text>
+                <Text style={s.forgotSub}>{tx('link.forgotSub')}</Text>
+                <Field label={tx('auth.email')} value={email} onChange={setEmail} placeholder={tx('auth.emailPh')} keyboard="email-address" />
+                <Messages error={error} notice={notice} />
+                <Button title={tx('link.sendReset')} icon="mail" onPress={resetEmail} disabled={busy || !email} />
+                <Pressable onPress={() => switchMode('login')} style={s.guestLink} accessibilityRole="button">
+                  <Text style={s.guestText}>{tx('link.back')}</Text>
                 </Pressable>
               </>
-            ) : null}
+            ) : (
+              <>
+                <Button title={tx('auth.google')} variant="secondary" icon="logo-google" onPress={() => setGoogleOpen(true)} />
+                <View style={s.divider}>
+                  <View style={s.line} />
+                  <Text style={s.dividerText}>{tx('auth.orEmail')}</Text>
+                  <View style={s.line} />
+                </View>
 
-            {error ? (
-              <View style={s.error}>
-                <Ionicons name="alert-circle" size={18} color={t.wrong} />
-                <Text style={s.errorText}>{error}</Text>
-              </View>
-            ) : null}
+                {/* Week-11 feedback: first name and surname in separate fields */}
+                {mode === 'signup' ? (
+                  <View style={s.nameRow}>
+                    <View style={{ flex: 1 }}>
+                      <Field label={tx('auth.firstName')} value={first} onChange={setFirst} placeholder={tx('auth.firstNamePh')} capitalize="words" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Field label={tx('auth.lastName')} value={last} onChange={setLast} placeholder={tx('auth.lastNamePh')} capitalize="words" />
+                    </View>
+                  </View>
+                ) : null}
+                <Field label={tx('auth.email')} value={email} onChange={setEmail} placeholder={tx('auth.emailPh')} keyboard="email-address" />
+                <View>
+                  <Field label={tx('auth.password')} value={password} onChange={setPassword} placeholder={tx('auth.passwordPh')} secure={!showPw} />
+                  <Pressable style={s.eye} onPress={() => setShowPw(!showPw)} accessibilityLabel={tx('auth.showPw')}>
+                    <Ionicons name={showPw ? 'eye-off-outline' : 'eye-outline'} size={20} color={t.muted} />
+                  </Pressable>
+                </View>
+                {mode === 'login' ? (
+                  <Pressable onPress={() => switchMode('forgot')} style={s.forgotLink} accessibilityRole="button">
+                    <Text style={s.forgotLinkText}>{tx('link.forgot')}</Text>
+                  </Pressable>
+                ) : null}
 
-            <Button title={mode === 'login' ? tx('auth.login') : tx('auth.create')} onPress={submit} disabled={busy} />
-            <Pressable onPress={guest} disabled={busy} style={s.guestLink} accessibilityRole="button">
-              <Text style={s.guestText}>{tx('auth.guest')}</Text>
-            </Pressable>
+                {mode === 'signup' ? (
+                  <>
+                    <View style={{ marginBottom: space.md }}>
+                      {pw.rules.map((r) => (
+                        <View key={r.key} style={s.rule}>
+                          <Ionicons name={r.ok ? 'checkmark-circle' : 'ellipse-outline'} size={16} color={r.ok ? t.correct : t.muted} />
+                          <Text style={[s.ruleText, r.ok && { color: t.correct }]}>{tx(r.key)}</Text>
+                        </View>
+                      ))}
+                    </View>
+                    <Pressable style={s.consent} onPress={() => setConsent(!consent)}>
+                      <Ionicons name={consent ? 'checkbox' : 'square-outline'} size={22} color={consent ? t.accentStrong : t.muted} />
+                      <Text style={s.consentText}>
+                        {tx('auth.consentA')}
+                        <Text style={s.link} onPress={() => setPrivacyOpen(true)}>
+                          {tx('auth.consentLink')}
+                        </Text>
+                        {tx('auth.consentB')}
+                      </Text>
+                    </Pressable>
+                  </>
+                ) : null}
+
+                <Messages error={error} notice={notice} />
+                {mode === 'login' && offerLink ? (
+                  <Button title={tx('link.sendSignin')} variant="secondary" icon="mail-unread" onPress={resetEmail} disabled={busy || !email} style={{ marginBottom: space.md }} />
+                ) : null}
+
+                <Button title={mode === 'login' ? tx('auth.login') : tx('auth.create')} onPress={submit} disabled={busy} />
+                <Pressable onPress={guest} disabled={busy} style={s.guestLink} accessibilityRole="button">
+                  <Text style={s.guestText}>{tx('auth.guest')}</Text>
+                </Pressable>
+              </>
+            )}
           </Card>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -150,6 +212,18 @@ export default function AuthScreen() {
         }}
       />
     </SafeAreaView>
+  );
+}
+
+function Messages({ error, notice }) {
+  const t = useTheme();
+  const s = useStyles();
+  if (!error && !notice) return null;
+  return (
+    <View style={[s.error, notice && !error && { backgroundColor: t.correct + '22' }]}>
+      <Ionicons name={error ? 'alert-circle' : 'mail-open'} size={18} color={error ? t.wrong : t.correct} />
+      <Text style={[s.errorText, !error && { color: t.correct }]}>{error || notice}</Text>
+    </View>
   );
 }
 
@@ -211,6 +285,11 @@ const useStyles = makeStyles((t) => ({
     backgroundColor: t.bg,
   },
   eye: { position: 'absolute', right: 10, top: 31, padding: 4 },
+  nameRow: { flexDirection: 'row', gap: space.sm },
+  forgotLink: { alignSelf: 'flex-end', marginTop: -6, marginBottom: space.md, paddingVertical: 2 },
+  forgotLinkText: { color: t.accentStrong, fontWeight: '700', fontSize: font.small },
+  forgotTitle: { fontSize: font.large, fontWeight: '900', color: t.text, marginBottom: 6 },
+  forgotSub: { color: t.muted, fontSize: font.body, lineHeight: 20, marginBottom: space.lg },
   rule: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 3 },
   ruleText: { fontSize: font.small, color: t.muted },
   consent: { flexDirection: 'row', alignItems: 'center', gap: space.sm, marginBottom: space.md },

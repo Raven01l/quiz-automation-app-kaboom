@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Pressable, Text, View } from 'react-native';
+import { Image, Modal, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { card, font, makeStyles, space, useTheme } from '../theme';
 import { useApp } from '../AppContext';
@@ -15,6 +15,22 @@ export function Logo({ small }) {
       <Text style={[s.logoText, small && { fontSize: 22 }]}>
         Kaboom<Text style={s.logoBang}>!</Text>
       </Text>
+    </View>
+  );
+}
+
+// Profile picture: the user's own photo if they added one, otherwise the automatic letter avatar
+export function Avatar({ name = '', photo, size = 40, tilt = false, style }) {
+  const t = useTheme();
+  const radius = tilt ? size / 3 : size / 2;
+  const box = { width: size, height: size, borderRadius: radius, overflow: 'hidden', alignItems: 'center', justifyContent: 'center', backgroundColor: t.gold };
+  return (
+    <View style={[box, tilt && { transform: [{ rotate: '-6deg' }] }, style]}>
+      {photo ? (
+        <Image source={{ uri: photo }} style={{ width: size, height: size }} accessibilityIgnoresInvertColors />
+      ) : (
+        <Text style={{ fontSize: size * 0.44, fontWeight: '900', color: '#1A1033' }}>{(name.trim()[0] || '?').toUpperCase()}</Text>
+      )}
     </View>
   );
 }

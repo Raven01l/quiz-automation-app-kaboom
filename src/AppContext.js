@@ -4,8 +4,8 @@ import { backend } from './backend';
 import { storage } from './storage';
 import { THEMES, ThemeContext } from './theme';
 import { translate } from './i18n';
-import { checkPassword, isEmail, shuffle } from './utils';
-import { LOCK_MINUTES, MAX_ATTEMPTS, normalizeCategory } from './config';
+import { checkPassword, cleanNamePart, isEmail, isNamePart, leaderboardFrom, maskEmail, publicName, shuffle } from './utils';
+import { APP_VERSION, LOCK_MINUTES, MAX_ATTEMPTS, PW_LINK_MINUTES, normalizeCategory } from './config';
 
 const AppContext = createContext(null);
 export const useApp = () => useContext(AppContext);
@@ -18,6 +18,8 @@ const fixGame = (g) => ({ ...g, category: normalizeCategory(g.category), answers
 const DAY = 24 * 60 * 60 * 1000;
 
 // Firebase error codes → keys in i18n.js
+const DAY_MS = 24 * 60 * 60000;
+
 const ERRORS = {
   'auth/email-already-in-use': 'err.exists',
   'auth/invalid-email': 'err.email',
@@ -42,6 +44,7 @@ const ERRORS = {
   'pw/recent': 'pw.errRecent',
   'auth/invalid-action-code': 'pw.errUsed',
   'auth/expired-action-code': 'pw.errExpired',
+  'link/no-account': 'link.noAccount',
 };
 
 export function AppProvider({ children }) {
@@ -52,11 +55,15 @@ export function AppProvider({ children }) {
   const [route, setRoute] = useState({ screen: 'Home', params: {}, n: 0 });
   const [lang, setLangState] = useState('tr');
   const pendingProfile = useRef(null); // filled in by sign-up / guest before Firebase signs the user in
+  const resetCodeUsed = useRef(false); // the reset code was spent (temporary password set, user signed in)
+  const [showWhatsNew, setShowWhatsNew] = useState(false);
+  // 'recent' | 'rules' | null: the password was reset on Firebase's page to one the app doesn't allow
+  const [mustChangePw, setMustChangePw] = useState(null);
   // Set when the web version was opened from an emailed password-change link
   const [pwLink, setPwLink] = useState(() => {
     if (!backend.isConfigured || typeof window === 'undefined' || !window.location?.href) return null;
     try {
-      return backend.readPasswordLink(window.location.href);
+      return backend.readResetLink(window.location.href);
     } catch {
       return null;
     }
@@ -75,6 +82,7 @@ export function AppProvider({ children }) {
     return backend.onAuth(async (authUser) => {
       if (!authUser) {
         setUser(null);
+        setMustChangePw(null);
         setGames([]);
         setLoading(false);
         return;
@@ -89,9 +97,17 @@ export function AppProvider({ children }) {
         }
         const [g, q] = await Promise.all([backend.listGames(authUser.uid), backend.listApprovedQuestions()]);
         setGames(g.map(fixGame));
+        // Leaderboard entry rebuilt from the whole history (also for players who played before it existed)
+        if (!authUser.isAnonymous && g.length) {
+          const shown = publicName(profile.fullName, { ...DEFAULT_PREFS, ...(profile.prefs || {}) }.hideName);
+          backend.setLeaderboard(authUser.uid, leaderboardFrom(g.map(fixGame), shown)).catch((e) => console.warn('Leaderboard not saved', e?.code || e));
+        }
         setCommunity(q.map(fixQuestion));
+        if (!authUser.isAnonymous) backend.mustChangePassword(authUser.uid).then((r) => r && setMustChangePw(r));
         setUser({ ...profile, uid: authUser.uid, isAnonymous: authUser.isAnonymous });
         setRoute({ screen: 'Home', params: {}, n: Date.now() });
+        // "Yenilikler" pops up once after each new version
+        storage.seenVersion().then((v) => setShowWhatsNew(v !== APP_VERSION));
       } catch (e) {
         console.warn('Loading profile failed', e);
         setUser(null);
@@ -100,9 +116,11 @@ export function AppProvider({ children }) {
     });
   }, []);
 
-  function newProfile(fullName, authUser) {
+  function newProfile(fullName, authUser, names = {}) {
     return {
       fullName,
+      firstName: names.first || null,
+      lastName: names.last || null,
       email: authUser?.email || null,
       provider: authUser?.isAnonymous ? 'guest' : 'email',
       role: 'user',
@@ -118,13 +136,18 @@ export function AppProvider({ children }) {
   }
 
   // ---------- Accounts ----------
-  async function signUp({ fullName, email, password, consent }) {
+  // Week-11 feedback: first name and surname are kept in separate fields
+  async function signUp({ first, last, email, password, consent }) {
     const e = email.trim().toLowerCase();
-    if (fullName.trim().split(/\s+/).length < 2) return t('err.name');
+    if (!cleanNamePart(first)) return t('err.firstName');
+    if (!cleanNamePart(last)) return t('err.lastName');
+    if (!isNamePart(first) || !isNamePart(last)) return t('err.nameChars');
+    const names = { first: cleanNamePart(first), last: cleanNamePart(last) };
+    const fullName = `${names.first} ${names.last}`;
     if (!isEmail(e)) return t('err.email');
     if (!checkPassword(password).valid) return t('err.pwRules');
     if (!consent) return t('err.consent');
-    pendingProfile.current = { ...newProfile(fullName.trim(), { email: e }), consentAt: Date.now() };
+    pendingProfile.current = { ...newProfile(fullName, { email: e }, names), consentAt: Date.now() };
     try {
       await backend.signUp({ email: e, password });
       return null;
@@ -134,30 +157,65 @@ export function AppProvider({ children }) {
     }
   }
 
+  // Wrong passwords pause only THIS device (stored on the device, not on the account), so someone
+  // who knows your email can't lock you out of your own account (week-11 feedback).
+  // When it is paused, the real owner can still get in with an emailed sign-in link.
   async function logIn({ email, password }) {
     const e = email.trim().toLowerCase();
     const attempts = await storage.attempts();
     const a = attempts[e] || { count: 0, level: 0, lockedUntil: 0 };
-    if (a.lockedUntil > Date.now()) return t('err.locked', { n: Math.ceil((a.lockedUntil - Date.now()) / 60000) });
+    const locked = a.lockedUntil > Date.now();
+    // A reset email was asked for from this paused device: the new password may be tried a few
+    // times (3) so the owner isn't kept waiting after resetting; a guesser still gets only 3 tries.
+    const resetTry = locked && a.resetAt && Date.now() - a.resetAt < DAY_MS && (a.resetTries || 0) < 3;
+    if (locked && !resetTry) return { error: t('err.locked', { n: Math.ceil((a.lockedUntil - Date.now()) / 60000) }), offerLink: true };
+    if (resetTry) {
+      a.resetTries = (a.resetTries || 0) + 1;
+      attempts[e] = a;
+      await storage.saveAttempts(attempts);
+    }
     try {
-      await backend.logIn({ email: e, password });
+      const res = await backend.logIn({ email: e, password });
+      if (res?.mustChange) setMustChangePw(res.reason || 'recent');
       delete attempts[e];
       await storage.saveAttempts(attempts);
       return null;
     } catch (err) {
-      if (ERRORS[err?.code] !== 'err.badLogin') return errorText(err);
+      if (err?.code === 'auth/too-many-requests') return { error: t('err.tooMany'), offerLink: true };
+      if (ERRORS[err?.code] !== 'err.badLogin') return { error: errorText(err) };
+      if (resetTry) return { error: t('err.locked', { n: Math.ceil((a.lockedUntil - Date.now()) / 60000) }), offerLink: true };
       a.count += 1;
-      let msg = t('err.wrongPw', { n: MAX_ATTEMPTS - a.count });
+      let res = { error: t('err.wrongPw', { n: MAX_ATTEMPTS - a.count }), offerLink: a.count >= 2 };
       if (a.count >= MAX_ATTEMPTS) {
         const min = LOCK_MINUTES[Math.min(a.level, LOCK_MINUTES.length - 1)];
         a.lockedUntil = Date.now() + min * 60000;
         a.level += 1;
         a.count = 0;
-        msg = t('err.lockedNow', { n: min });
+        res = { error: t('err.lockedNow', { n: min }), offerLink: true };
       }
       attempts[e] = a;
       await storage.saveAttempts(attempts);
-      return msg;
+      return res;
+    }
+  }
+
+  // Password reset email ("Şifremi unuttum", or the button on a paused device)
+  async function sendPasswordReset(email) {
+    const e = email.trim().toLowerCase();
+    if (!isEmail(e)) return { error: t('err.email') };
+    try {
+      await backend.sendPasswordReset(e);
+      // Remember it on this device, so a paused device lets the new password in (see logIn)
+      const attempts = await storage.attempts();
+      if (attempts[e]) {
+        // The 3 tries are per day: asking for more emails doesn't give more tries
+        const fresh = attempts[e].resetAt && Date.now() - attempts[e].resetAt < DAY_MS;
+        attempts[e] = { ...attempts[e], resetAt: fresh ? attempts[e].resetAt : Date.now(), resetTries: fresh ? attempts[e].resetTries || 0 : 0 };
+        await storage.saveAttempts(attempts);
+      }
+      return { text: t('link.sent', { e: maskEmail(e), m: PW_LINK_MINUTES }) };
+    } catch (err) {
+      return { error: errorText(err) };
     }
   }
 
@@ -178,40 +236,64 @@ export function AppProvider({ children }) {
     navigate('Home');
   }
 
-  // Password change, step 1: check the current password, then email a 60-minute link
+  // Password change from Profile: check the current password, then email a 60-minute reset link
   async function requestPasswordChange(current) {
     if (!current) return { error: t('err.currentPw') };
     try {
-      return await backend.requestPasswordChange(current);
+      const res = await backend.requestPasswordChange(current);
+      return { ...res, minutes: PW_LINK_MINUTES };
     } catch (err) {
-      if (err?.code === 'auth/operation-not-allowed') return { error: t('pw.errSetup') };
       return { error: ERRORS[err?.code] === 'err.badLogin' ? t('err.currentPw') : errorText(err) };
     }
   }
 
-  // Step 2 (web): sign in with the link and check it is still valid
-  async function openPasswordLink(email) {
+  // Reset page (web): is the emailed code still valid? Returns { email } or { error }
+  async function checkResetLink() {
     try {
-      const e = email.trim().toLowerCase();
-      if (!isEmail(e)) return t('err.email');
-      await backend.openPasswordLink(window.location.href, e, pwLink.token);
+      return { email: await backend.checkResetCode(pwLink.oobCode) };
+    } catch (err) {
+      return { error: errorText(err) };
+    }
+  }
+
+  // Reset page: the new password must follow the rules and not be one of the last 5
+  async function finishPasswordChange(email, next, again) {
+    if (!checkPassword(next).valid) return t('err.newPwRules');
+    if (next !== again) return t('pw.errMatch');
+    try {
+      await backend.finishReset(pwLink.oobCode, email, next, resetCodeUsed.current);
+      resetCodeUsed.current = true;
+      // The owner proved they read this inbox: the wrong-password pause on this device ends
+      const attempts = await storage.attempts();
+      delete attempts[email.toLowerCase()];
+      await storage.saveAttempts(attempts);
       return null;
     } catch (err) {
-      if (err?.code === 'auth/invalid-email') return t('pw.errEmail');
+      if (err?.code === 'pw/recent') resetCodeUsed.current = true; // signed in with the temporary password
       return errorText(err);
     }
   }
 
-  // Step 3 (web): the new password must follow the rules and not be one of the last 5
-  async function finishPasswordChange(next, again) {
+  // After a reset on Firebase's page: the new password broke a rule, so a new one is chosen here
+  async function setForcedPassword(next, again) {
     if (!checkPassword(next).valid) return t('err.newPwRules');
     if (next !== again) return t('pw.errMatch');
     try {
-      await backend.finishPasswordChange(pwLink.token, next);
+      await backend.setNewPassword(next);
       return null;
     } catch (err) {
+      // An old session can't change the password: sign in again, the check runs again then
+      if (err?.code === 'auth/requires-recent-login') {
+        await backend.logOut();
+        return t('pw.signInAgain');
+      }
       return errorText(err);
     }
+  }
+
+  function closeForcedPassword() {
+    setMustChangePw(null);
+    navigate('Home');
   }
 
   // Leave the link page: clean the address bar so a refresh doesn't reopen it
@@ -248,8 +330,31 @@ export function AppProvider({ children }) {
     }
   }
 
+  async function updateName(first, last) {
+    if (!cleanNamePart(first)) return t('err.firstName');
+    if (!cleanNamePart(last)) return t('err.lastName');
+    if (!isNamePart(first) || !isNamePart(last)) return t('err.nameChars');
+    const f = cleanNamePart(first);
+    const l = cleanNamePart(last);
+    await patchProfile({ firstName: f, lastName: l, fullName: `${f} ${l}` });
+    backend.setLeaderboardName(user.uid, publicName(`${f} ${l}`, prefs.hideName)).catch(() => {});
+    return null;
+  }
+
+  // Profile photo: a small JPEG (data URL) on the profile, or null for the automatic avatar
+  const setPhoto = (photo) => patchProfile({ photo: photo || null });
+
+  function closeWhatsNew() {
+    setShowWhatsNew(false);
+    storage.saveSeenVersion(APP_VERSION);
+  }
+
   const prefs = { ...DEFAULT_PREFS, ...(user?.prefs || {}) };
-  const updatePrefs = (change) => patchProfile({ prefs: { ...prefs, ...change } });
+  const updatePrefs = (change) => {
+    // The leaderboard name follows the privacy setting
+    if ('hideName' in change && user && !user.isAnonymous) backend.setLeaderboardName(user.uid, publicName(user.fullName, change.hideName)).catch(() => {});
+    return patchProfile({ prefs: { ...prefs, ...change } });
+  };
 
   // Holiday mode: pauses the play streak and weekly goal instead of deleting the account
   const holidays = user?.holidays || [];
@@ -270,8 +375,18 @@ export function AppProvider({ children }) {
     setGames((g) => [game, ...g]);
     try {
       await backend.addGame(user.uid, game);
+      if (!user.isAnonymous) await backend.addToLeaderboard(user.uid, game, publicName(user.fullName, prefs.hideName));
     } catch (e) {
       console.warn('Saving game failed', e);
+    }
+  }
+
+  // Leaderboard: top 20 overall or in one category
+  async function loadLeaderboard(category) {
+    try {
+      return { rows: await backend.listLeaderboard(category) };
+    } catch (err) {
+      return { rows: [], error: errorText(err) };
     }
   }
 
@@ -328,11 +443,69 @@ export function AppProvider({ children }) {
   const totalPoints = useMemo(() => games.reduce((s, g) => s + g.score, 0), [games]);
 
   // ---------- Live duels ----------
-  async function createDuel({ category, count, timeLimit }) {
+  // The photo is shown to opponents only when the player doesn't hide their name
+  const sharedPhoto = () => (prefs.hideName ? null : user?.photo || null);
+
+  // Picks the questions for a duel (online room or same device)
+  function pickDuelQuestions(category, count) {
     const pool = questions.filter((q) => category === 'mixed' || q.category === category);
-    const picked = shuffle(pool).slice(0, count).map(({ id, category: c, difficulty, question, answers, correct, fact }) => ({ id, category: c, difficulty, question, answers, correct, fact }));
+    return shuffle(pool).slice(0, count).map(({ id, category: c, difficulty, question, answers, correct, fact }) => ({ id, category: c, difficulty, question, answers, correct, fact }));
+  }
+
+  // ---------- Same-device duel (week-11 idea) ----------
+  // Player 2 signs in with their own account just for this game; player 1 stays signed in.
+  async function playerTwoLogIn(email, password) {
+    const e = email.trim().toLowerCase();
+    if (!isEmail(e)) return { error: t('err.email') };
+    if (e === (user.email || '').toLowerCase()) return { error: t('local.same') };
+    const attempts = await storage.attempts();
+    const a = attempts[e] || { count: 0, level: 0, lockedUntil: 0 };
+    if (a.lockedUntil > Date.now()) return { error: t('err.locked', { n: Math.ceil((a.lockedUntil - Date.now()) / 60000) }) };
     try {
-      const code = await backend.createDuel({ hostUid: user.uid, hostName: user.fullName, category, timeLimit, questions: picked });
+      const p2 = await backend.playerTwoLogIn(e, password);
+      if (p2.uid === user.uid) {
+        await backend.playerTwoLogOut();
+        return { error: t('local.same') };
+      }
+      delete attempts[e];
+      await storage.saveAttempts(attempts);
+      return { player: p2 };
+    } catch (err) {
+      if (ERRORS[err?.code] !== 'err.badLogin') return { error: errorText(err) };
+      a.count += 1;
+      let msg = t('err.wrongPw', { n: MAX_ATTEMPTS - a.count });
+      if (a.count >= MAX_ATTEMPTS) {
+        const min = LOCK_MINUTES[Math.min(a.level, LOCK_MINUTES.length - 1)];
+        a.lockedUntil = Date.now() + min * 60000;
+        a.level += 1;
+        a.count = 0;
+        msg = t('err.lockedNow', { n: min });
+      }
+      attempts[e] = a;
+      await storage.saveAttempts(attempts);
+      return { error: msg };
+    }
+  }
+
+  const playerTwoLogOut = () => backend.playerTwoLogOut();
+
+  // Saves the finished game to both accounts (a guest player 2 has nothing to save)
+  async function saveLocalDuel(gameP1, p2, gameP2) {
+    await saveGame(gameP1);
+    if (!p2?.uid) return true;
+    try {
+      await backend.playerTwoSaveGame(p2.uid, gameP2, publicName(p2.fullName, p2.hideName));
+      return true;
+    } catch (e) {
+      console.warn('Saving player 2 game failed', e);
+      return false;
+    }
+  }
+  // Week-12 feedback: the creator sets how many players fit (2–6) and whether the room is public
+  async function createDuel({ category, count, timeLimit, maxPlayers = 2, visibility = 'private' }) {
+    const picked = pickDuelQuestions(category, count);
+    try {
+      const code = await backend.createDuel({ hostUid: user.uid, hostName: user.fullName, hostPhoto: sharedPhoto(), category, timeLimit, questions: picked, maxPlayers, visibility });
       return { code };
     } catch (err) {
       return { error: errorText(err) };
@@ -342,21 +515,32 @@ export function AppProvider({ children }) {
   async function joinDuel(code) {
     const c = code.trim().toUpperCase();
     try {
-      await backend.joinDuel(c, user.uid, user.fullName);
+      await backend.joinDuel(c, user.uid, user.fullName, sharedPhoto());
       return { code: c };
     } catch (err) {
       return { error: errorText(err) };
     }
   }
 
+  async function listPublicDuels() {
+    try {
+      return { rooms: await backend.listPublicDuels() };
+    } catch (err) {
+      return { rooms: [], error: errorText(err) };
+    }
+  }
+
   const value = {
     loading, user, games, prefs, route, navigate, lang, setLang, tx: t, errorText,
     questions, questionMap, community, toReview, totalPoints, holidays, activeHoliday,
-    signUp, logIn, guestLogIn, logOut, deleteAccount,
-    requestPasswordChange, pwLink, openPasswordLink, finishPasswordChange, closePasswordLink,
+    signUp, logIn, guestLogIn, logOut, deleteAccount, sendPasswordReset, updateName, setPhoto,
+    showWhatsNew, setShowWhatsNew, closeWhatsNew,
+    pickDuelQuestions, playerTwoLogIn, playerTwoLogOut, saveLocalDuel,
+    requestPasswordChange, pwLink, checkResetLink, finishPasswordChange, closePasswordLink,
+    mustChangePw, setForcedPassword, closeForcedPassword,
     saveGame, updatePrefs, startHoliday, endHoliday,
     submitQuestion, listMySubmissions, listPending, moderate, importQuestions, refreshCommunity,
-    createDuel, joinDuel, isAdmin: user?.role === 'admin', isConfigured: backend.isConfigured,
+    createDuel, joinDuel, listPublicDuels, loadLeaderboard, isAdmin: user?.role === 'admin', isConfigured: backend.isConfigured,
   };
 
   const theme = THEMES[prefs.theme] || THEMES.day;

@@ -4,6 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 const KEY = {
   lang: 'kaboom:lang',
   attempts: 'kaboom:loginAttempts',
+  seenVersion: 'kaboom:seenVersion',
 };
 
 async function read(key, fallback) {
@@ -22,4 +23,6 @@ export const storage = {
   saveLang: (v) => write(KEY.lang, v),
   attempts: () => read(KEY.attempts, {}),
   saveAttempts: (v) => write(KEY.attempts, v),
+  seenVersion: () => read(KEY.seenVersion, null),
+  saveSeenVersion: (v) => write(KEY.seenVersion, v),
 };

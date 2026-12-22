@@ -6,7 +6,7 @@ import { useApp } from '../AppContext';
 import { Button, ConfirmDialog, ProgressBar } from '../components/ui';
 import { categoryInfo } from '../config';
 import { ANSWER_TILES, font, makeStyles, space, useTheme } from '../theme';
-import { formatNumber, pointsFor } from '../utils';
+import { difficultyMultiplier, formatNumber, pointsFor } from '../utils';
 import { localize } from '../i18n';
 
 const READY_SECONDS = 3;
@@ -81,7 +81,7 @@ export default function GameScreen() {
     const timeMs = Math.min(Date.now() - startedAt.current, timeLimit * 1000);
     const correct = choice !== null && choice === q.correct;
     const newStreak = correct ? streak + 1 : 0;
-    const pts = correct ? pointsFor(timeMs, timeLimit, newStreak) : { base: 0, bonus: 0, total: 0 };
+    const pts = correct ? pointsFor(timeMs, timeLimit, newStreak, q.difficulty) : { base: 0, bonus: 0, total: 0 };
     setStreak(newStreak);
     setBestStreak((b) => Math.max(b, newStreak));
     setScore((sc) => sc + pts.total);
@@ -171,6 +171,8 @@ export default function GameScreen() {
               <Ionicons name={cat.icon} size={14} color={cat.color} />
               <Text style={[s.catText, { color: cat.color }]}>{tx(`cat.${cat.id}`)}</Text>
             </View>
+            <DifficultyTag difficulty={q.difficulty} />
+            <View style={{ flex: 1 }} />
             {phase === 'question' ? (
               <View style={s.timer}>
                 <Text style={[s.timerText, { color: timerColor }]}>{Math.ceil(leftMs / 1000)}</Text>
@@ -271,6 +273,7 @@ function Feedback({ result }) {
               : tx('fb.points', { n: formatNumber(points.base, lang) })
             : tx('fb.lost')}
         </Text>
+        {correct && points.mult > 1 ? <Text style={s.feedbackSub}>{tx('fb.diffBonus', { d: tx(`diff.${points.mult >= 1.5 ? 3 : 2}`), m: formatMult(points.mult, lang) })}</Text> : null}
       </View>
       {correct && streak >= 2 ? (
         <View style={s.streak}>
@@ -344,3 +347,24 @@ const useStyles = makeStyles((t) => ({
   fact: { flexDirection: 'row', gap: space.sm, backgroundColor: t.surface, borderRadius: 14, padding: space.md, marginTop: space.lg, borderWidth: 1, borderColor: t.border },
   factText: { flex: 1, color: t.text, lineHeight: 20 },
 }));
+
+// Week-12 feedback: show how hard the question is and how much it multiplies the points
+export function DifficultyTag({ difficulty }) {
+  const { tx, lang } = useApp();
+  const t = useTheme();
+  const d = difficulty || 1;
+  const color = d === 3 ? t.wrong : d === 2 ? '#F59E0B' : t.correct;
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: color + '22', marginLeft: 6 }}>
+      <Ionicons name="speedometer" size={13} color={color} />
+      <Text style={{ color, fontWeight: '800', fontSize: font.small }}>
+        {tx(`diff.${d}`)} ×{formatMult(difficultyMultiplier(d), lang)}
+      </Text>
+    </View>
+  );
+}
+
+// 1.25 -> "1,25" in Turkish, "1.25" in English
+function formatMult(m, lang) {
+  return lang === 'tr' ? String(m).replace('.', ',') : String(m);
+}
